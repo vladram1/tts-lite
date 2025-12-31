@@ -1,0 +1,40 @@
+# Secrets / env
+.env
+*.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# Runtime / generated audio
+output/
+tmp/
+*.mp3
+*.wav
+
+# Docker
+*.log
+docker-compose.override.yml
+
+# Certificates / keys
+*.key
+*.pem
+*.crt
+*.csr
+certs/
+private/
+
+# Local test artifacts
+*.sqlite
+*.db
+.pytest_cache/
+.mypy_cache/
+.cache/
+

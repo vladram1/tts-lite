@@ -1,0 +1,3 @@
+- Docker + Docker Compose
+- Piper voices (`.onnx`) placed in your voices directory
+- FFmpeg is inside the container (installed via Dockerfile)

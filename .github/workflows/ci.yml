@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "develop"]
+  pull_request:
+
+jobs:
+  docker-build-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Build image
+        run: docker build -t tts-lite-ci ./api
+
+      - name: Run container (smoke)
+        run: |
+          mkdir -p /tmp/piper_voices /tmp/output /tmp/tmp
+          # create a fake .onnx so /voices returns something (CI doesn't need real models)
+          touch /tmp/piper_voices/fake_voice.onnx
+
+          docker run -d --rm --name tts-lite-ci \
+            -e PIPER_VOICES_DIR=/data/piper_voices \
+            -e TTS_OUTPUT_DIR=/data/output \
+            -e TTS_TMP_DIR=/data/tmp \
+            -e TTS_API_KEY=testkey \
+            -e PUBLIC_BASE_URL=http://localhost:8080 \
+            -p 8080:8080 \
+            -v /tmp/piper_voices:/data/piper_voices:ro \
+            -v /tmp/output:/data/output \
+            -v /tmp/tmp:/data/tmp \
+            tts-lite-ci
+
+          # wait a moment
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/health && break
+            sleep 1
+          done
+
+      - name: Test /health
+        run: |
+          curl -fsS http://127.0.0.1:8080/health | jq -e '.status=="ok"'
+
+      - name: Test /voices requires auth
+        run: |
+          set +e
+          curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/voices | grep -q "^401$"
+          set -e
+          curl -fsS http://127.0.0.1:8080/voices -H "X-API-Key: testkey" | jq -e '.voices | length >= 1'
+
+      - name: Stop container
+        if: always()
+        run: docker stop tts-lite-ci || true
+

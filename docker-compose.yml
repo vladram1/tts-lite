@@ -1,0 +1,29 @@
+services:
+  tts-api:
+    build: ./api
+    container_name: tts-api
+    restart: unless-stopped
+
+    # Hardening: make container filesystem read-only
+    read_only: true
+    tmpfs:
+      - /tmp
+
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${BIND_PORT:-8080}:8080"
+
+    environment:
+      PIPER_VOICES_DIR: /data/piper_voices
+      TTS_OUTPUT_DIR: /data/output
+      TTS_TMP_DIR: /data/tmp
+
+      # Secret; loaded from .env (do not commit .env)
+      TTS_API_KEY: "${TTS_API_KEY}"
+
+      # For UI copy/curl text
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:8080}"
+
+    volumes:
+      - "${HOST_VOICES_DIR:-/mnt/data/tts/piper_voices}:/data/piper_voices:ro"
+      - "${HOST_OUTPUT_DIR:-/mnt/data/tts/output}:/data/output"
+      - "${HOST_TMP_DIR:-/mnt/data/tts/tmp}:/data/tmp"
