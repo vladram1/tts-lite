@@ -1,25 +1,52 @@
-import os
-import re
-import subprocess
-import uuid
-from pathlib import Path
-from typing import Optional
+# Importaciones necesarias para el funcionamiento de la API
+import os  # Para acceso a variables de entorno
+import re  # Para expresiones regulares (validación de nombres de archivo)
+import subprocess  # Para ejecutar comandos externos (piper y ffmpeg)
+import uuid  # Para generar IDs únicos para archivos
+from pathlib import Path  # Para manejo de rutas de archivos
+from typing import Optional  # Para tipos opcionales en Python
 
-from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import HTMLResponse, FileResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Header  # Framework web y manejo de errores HTTP
+from fastapi.responses import HTMLResponse, FileResponse  # Respuestas HTML y de archivos
+from pydantic import BaseModel, Field  # Validación de modelos de datos
 
+# =========================
+# Configuración (paths/env)
+# =========================
+
+# Configuración de directorios desde variables de entorno (con valores por defecto)
+# PIPER_VOICES_DIR: Directorio donde se almacenan los modelos de voz (.onnx)
 PIPER_VOICES_DIR = Path(os.environ.get("PIPER_VOICES_DIR", "/data/piper_voices"))
+# OUT_DIR: Directorio donde se guardan los archivos MP3 finales
 OUT_DIR = Path(os.environ.get("TTS_OUTPUT_DIR", "/data/output"))
+# TMP_DIR: Directorio temporal para archivos WAV intermedios
 TMP_DIR = Path(os.environ.get("TTS_TMP_DIR", "/data/tmp"))
+# PUBLIC_BASE_URL: URL base pública para generar enlaces de descarga
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8080")
+# API_KEY: Clave de API para autenticación (vacía = modo desarrollo sin autenticación)
 API_KEY = os.environ.get("TTS_API_KEY", "")
 
+# Crear los directorios si no existen
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
+# Para concatenar WAV con precisión (y que FFmpeg concat funcione sin sorpresas),
+# normalizamos todos los segmentos a un formato fijo.
+# Puedes ajustar estos defaults con env vars si quieres:
+#   TTS_WAV_SR=22050  (sample rate)
+#   TTS_WAV_CH=1      (channels)
+TARGET_SR = int(os.environ.get("TTS_WAV_SR", "22050"))
+TARGET_CH = int(os.environ.get("TTS_WAV_CH", "1"))
+
+# Expresión regular para sanitizar nombres de archivo (solo permite letras, números, puntos, guiones y guiones bajos)
 SAFE_NAME = re.compile(r"[^a-zA-Z0-9._-]+")
+
+# Inicialización de la aplicación FastAPI
 app = FastAPI(title="TTS Lite (Piper)")
+
+# ====================================
+# Auth helper (X-API-Key) (no cambia)
+# ====================================
 
 def require_api_key(x_api_key: Optional[str]):
     # If API key env var is unset, allow all (dev mode).
@@ -28,11 +55,123 @@ def require_api_key(x_api_key: Optional[str]):
     if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized (missing or invalid X-API-Key)")
 
+# ===========================================
+# Helpers de ejecución (piper/ffmpeg) + WAV
+# ===========================================
+
+def _run(cmd: list[str], *, input_bytes: Optional[bytes] = None, err_label: str = "command"):
+    """
+    Ejecuta un comando externo y convierte errores en HTTP 500 con stderr.
+    """
+    try:
+        subprocess.run(
+            cmd,
+            input=input_bytes,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{err_label} failed: {e.stderr.decode(errors='ignore')}",
+        )
+
+def _piper_to_wav(model_path: Path, text: str, wav_out: Path, length_scale: Optional[float]):
+    """
+    Ejecuta Piper: texto -> WAV.
+    """
+    cmd = ["python", "-m", "piper", "--model", str(model_path), "--output_file", str(wav_out)]
+    if length_scale is not None:
+        cmd += ["--length-scale", str(length_scale)]
+    _run(cmd, input_bytes=text.encode("utf-8"), err_label="piper")
+
+def _normalize_wav(wav_in: Path, wav_out: Path):
+    """
+    Normaliza WAV a SR/CH/PCM fijo para concatenación estable.
+    """
+    _run(
+        [
+            "ffmpeg", "-y",
+            "-i", str(wav_in),
+            "-ac", str(TARGET_CH),
+            "-ar", str(TARGET_SR),
+            "-c:a", "pcm_s16le",
+            str(wav_out),
+        ],
+        err_label="ffmpeg(normalize)",
+    )
+
+def _make_silence_wav(wav_out: Path, duration_ms: int):
+    """
+    Genera un WAV de silencio con duración EXACTA (ms), SR/CH/PCM fijo.
+    """
+    dur = max(int(duration_ms), 0) / 1000.0
+    channel_layout = "mono" if TARGET_CH == 1 else "stereo"
+    _run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi",
+            "-i", f"anullsrc=r={TARGET_SR}:cl={channel_layout}",
+            "-t", f"{dur:.3f}",
+            "-ac", str(TARGET_CH),
+            "-ar", str(TARGET_SR),
+            "-c:a", "pcm_s16le",
+            str(wav_out),
+        ],
+        err_label="ffmpeg(silence)",
+    )
+
+def _concat_wavs(wav_paths: list[Path], wav_out: Path):
+    """
+    Concatena WAVs en orden usando concat demuxer.
+    Requiere que todos tengan el mismo formato (por eso normalizamos).
+    """
+    list_file = wav_out.with_suffix(".concat.txt")
+    lines = [f"file '{str(p)}'\n" for p in wav_paths]
+    list_file.write_text("".join(lines), encoding="utf-8")
+    try:
+        _run(
+            [
+                "ffmpeg", "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(list_file),
+                "-c:a", "pcm_s16le",
+                str(wav_out),
+            ],
+            err_label="ffmpeg(concat)",
+        )
+    finally:
+        list_file.unlink(missing_ok=True)
+
+# =========================
+# Modelos API (Request)
+# =========================
+
 class TTSRequest(BaseModel):
-    model: str = Field(..., description="Model filename in piper_voices dir (must end with .onnx)")
-    text: str = Field(..., min_length=1, max_length=8000)
-    basename: Optional[str] = Field(None, description="Output filename base (optional)")
-    length_scale: Optional[float] = Field(None, ge=0.5, le=2.0)
+    model: str = Field(..., description="Model filename in piper_voices dir (must end with .onnx)")  # Nombre del archivo del modelo de voz (.onnx)
+    text: str = Field(..., min_length=1, max_length=8000)  # Texto a convertir (entre 1 y 8000 caracteres)
+    basename: Optional[str] = Field(None, description="Output filename base (optional)")  # Nombre base opcional para el archivo de salida
+    length_scale: Optional[float] = Field(None, ge=0.5, le=2.0)  # Velocidad de habla opcional (0.5 a 2.0, donde 1.0 es normal)
+    mp3_quality: Optional[int] = Field(None, ge=0, le=9, description="MP3 VBR quality for libmp3lame (-q:a). 0 best, 9 smallest.")
+    volume_pct: Optional[int] = Field(None, ge=10, le=300, description="Output volume percent (100 = unchanged).")
+    pitch_pct: Optional[int] = Field(None, ge=50, le=150, description="Pitch percent (100 = unchanged).")
+
+
+    # NUEVO (backward compatible):
+    # pause_between_lines_ms: pausa EXACTA entre líneas, tipo ttsmaker
+    # Si se envía y el texto es multiline (\n), se sintetiza por línea y se concatena WAV+silencio.
+    pause_between_lines_ms: Optional[int] = Field(
+        None,
+        ge=0,
+        le=5000,
+        description="Exact pause inserted between lines (ms). If provided and text is multiline, TTS runs per line and concatenates WAV + silence, then encodes once.",
+    )
+
+# =========================
+# Endpoints API
+# =========================
 
 @app.get("/health")
 def health():
@@ -41,6 +180,8 @@ def health():
         "voices_dir": str(PIPER_VOICES_DIR),
         "base_url": PUBLIC_BASE_URL,
         "auth": "x-api-key" if API_KEY else "disabled",
+        "wav_target_sr": TARGET_SR,
+        "wav_target_ch": TARGET_CH,
     }
 
 @app.get("/voices")
@@ -53,49 +194,117 @@ def voices(x_api_key: Optional[str] = Header(default=None)):
 def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
     require_api_key(x_api_key)
 
+    # Validación: el modelo debe terminar en .onnx
     if not req.model.endswith(".onnx"):
         raise HTTPException(status_code=400, detail="model must end with .onnx")
 
+    # Validación de ruta del modelo para prevenir path traversal attacks
     model_path = (PIPER_VOICES_DIR / req.model).resolve()
     if not str(model_path).startswith(str(PIPER_VOICES_DIR.resolve())):
         raise HTTPException(status_code=400, detail="Invalid model path")
     if not model_path.exists():
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model}")
 
+    # Generar nombre base del archivo
     base = req.basename or f"tts_{uuid.uuid4().hex[:10]}"
     base = SAFE_NAME.sub("_", base).strip("_")
+
+    # Rutas de salida
     wav_path = TMP_DIR / f"{base}.wav"
     mp3_path = OUT_DIR / f"{base}.mp3"
 
-    cmd = ["python", "-m", "piper", "--model", str(model_path), "--output_file", str(wav_path)]
-    if req.length_scale is not None:
-        cmd += ["--length-scale", str(req.length_scale)]
+    # Regla: si pause_between_lines_ms está definido y hay múltiples líneas,
+    # NO hacemos MP3 por segmentos. Hacemos WAV por línea + silencios + concat WAV + 1 solo encode.
+    multiline = "\n" in req.text
+    pause_ms = int(req.pause_between_lines_ms or 0)
+
+    tmp_created: list[Path] = []
 
     try:
-        subprocess.run(
-            cmd,
-            input=req.text.encode("utf-8"),
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as e:
-        raise HTTPException(status_code=500, detail=f"piper failed: {e.stderr.decode(errors='ignore')}")
+        if pause_ms > 0 and multiline:
+            lines = req.text.splitlines()
+            parts: list[Path] = []
 
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(wav_path), "-codec:a", "libmp3lame", "-q:a", "3", str(mp3_path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as e:
-        raise HTTPException(status_code=500, detail=f"ffmpeg failed: {e.stderr.decode(errors='ignore')}")
+            for i, line in enumerate(lines):
+                line = line.strip()
+                is_last = (i == len(lines) - 1)
+
+                # 1) Si hay texto en la línea: generar WAV por línea
+                if line:
+                    raw_wav = TMP_DIR / f"{base}_seg_{i:03d}.raw.wav"
+                    norm_wav = TMP_DIR / f"{base}_seg_{i:03d}.wav"
+                    _piper_to_wav(model_path, line, raw_wav, req.length_scale)
+                    tmp_created.extend([raw_wav, norm_wav])
+                    _normalize_wav(raw_wav, norm_wav)
+                    parts.append(norm_wav)
+
+                # 2) Insertar silencio exacto entre líneas (aunque la línea sea vacía)
+                if not is_last and pause_ms > 0:
+                    sil_wav = TMP_DIR / f"{base}_sil_{i:03d}.wav"
+                    _make_silence_wav(sil_wav, pause_ms)
+                    tmp_created.append(sil_wav)
+                    parts.append(sil_wav)
+
+            if not parts:
+                raise HTTPException(status_code=400, detail="Text contains no speakable lines.")
+
+            # 3) Concat WAVs (texto + silencios) a un solo WAV final
+            _concat_wavs(parts, wav_path)
+            tmp_created.append(wav_path)
+
+        else:
+            # Comportamiento original: Piper sobre todo el texto en un solo WAV
+            _piper_to_wav(model_path, req.text, wav_path, req.length_scale)
+            tmp_created.append(wav_path)
+
+        # 4) Encode MP3 UNA sola vez
+         q = int(req.mp3_quality if req.mp3_quality is not None else 3)
+         vol_pct = int(req.volume_pct if req.volume_pct is not None else 100)
+         pitch_pct = int(req.pitch_pct if req.pitch_pct is not None else 100)
+
+         filters = []
+
+         # volume
+         if vol_pct != 100:
+             filters.append(f"volume={vol_pct/100.0:.3f}")
+
+         # pitch (keep duration roughly the same by compensating tempo)
+         if pitch_pct != 100:
+             pitch = pitch_pct / 100.0
+             tempo = 1.0 / pitch
+             # atempo supports 0.5-2.0 per filter. clamp by chaining if needed.
+             if tempo < 0.5 or tempo > 2.0:
+                 # chain multiple atempo filters to keep each within range
+                 tempos = []
+                 t = tempo
+                 while t < 0.5:
+                     tempos.append(0.5)
+                     t /= 0.5
+                 while t > 2.0:
+                     tempos.append(2.0)
+                     t /= 2.0
+                 tempos.append(t)
+                 atempo_chain = ",".join([f"atempo={x:.6f}" for x in tempos])
+             else:
+                 atempo_chain = f"atempo={tempo:.6f}"
+
+             filters.append(
+                 f"asetrate={TARGET_SR}*{pitch:.6f},aresample={TARGET_SR},{atempo_chain}"
+             )
+
+         ffmpeg_cmd = ["ffmpeg", "-y", "-i", str(wav_path)]
+         if filters:
+             ffmpeg_cmd += ["-filter:a", ",".join(filters)]
+         ffmpeg_cmd += ["-codec:a", "libmp3lame", "-q:a", str(q), str(mp3_path)]
+
+         _run(ffmpeg_cmd, err_label="ffmpeg(mp3)")
+
     finally:
-        wav_path.unlink(missing_ok=True)
+        # Limpiar temporales (WAVs intermedios)
+        for p in tmp_created:
+            p.unlink(missing_ok=True)
 
     filename = mp3_path.name
-    # Note: download requires header auth; UI fetches it as a blob.
     return {
         "basename": base,
         "filename": filename,
@@ -107,6 +316,7 @@ def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
 def download(filename: str, x_api_key: Optional[str] = Header(default=None)):
     require_api_key(x_api_key)
 
+    # Validación básica: no permitir barras en el nombre y debe terminar en .mp3
     if "/" in filename or "\\" in filename or not filename.endswith(".mp3"):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
@@ -117,6 +327,10 @@ def download(filename: str, x_api_key: Optional[str] = Header(default=None)):
         raise HTTPException(status_code=404, detail="File not found")
 
     return FileResponse(path=target, media_type="audio/mpeg", filename=filename)
+
+# =========================
+# UI embebida (igual por ahora)
+# =========================
 
 UI_HTML = f"""
 <!doctype html>
@@ -316,24 +530,36 @@ UI_HTML = f"""
             </div>
           </div>
 
-          <div class="row" style="margin-top:10px">
-            <div class="col">
-              <label>Filename (optional)</label>
-              <input id="basename" type="text" placeholder="e.g. hook_001_en_f" />
-            </div>
-            <div class="col">
-              <label>Speed (length_scale)</label>
-              <select id="lengthScale">
-                <option value="">Default</option>
-                <option value="0.85">0.85 (faster)</option>
-                <option value="0.95">0.95</option>
-                <option value="1.00">1.00</option>
-                <option value="1.10">1.10</option>
-                <option value="1.20">1.20 (slower)</option>
-              </select>
-            </div>
+        <div class="row" style="margin-top:10px">
+          <div class="col">
+            <label>Filename (optional)</label>
+           <input id="basename" type="text" placeholder="e.g. hook_001_en_f" />
           </div>
 
+          <div class="col">
+            <label>Speed (length_scale)</label>
+            <select id="lengthScale">
+              <option value="">Default</option>
+              <option value="0.85">0.85 (faster)</option>
+              <option value="0.95">0.95</option>
+              <option value="1.00">1.00</option>
+              <option value="1.10">1.10</option>
+              <option value="1.20">1.20 (slower)</option>
+            </select>
+          </div>
+
+          <div class="col">
+            <label>Pause between lines (ms)</label>
+            <select id="pauseBetweenLines">
+              <option value="0">0 (none)</option>
+              <option value="200">200</option>
+              <option value="300" selected>300 </option>
+              <option value="500">500</option>
+              <option value="800">800</option>
+            </select>
+         </div>
+       </div>
+   
           <div style="margin-top:10px">
             <label>Text</label>
             <textarea id="text" placeholder="Paste your text here..."></textarea>
@@ -556,21 +782,32 @@ function clearText() {{
   document.getElementById("text").value = "";
   document.getElementById("basename").value = "";
   document.getElementById("lengthScale").value = "";
+  document.getElementById("pauseBetweenLines").value = "300";
   setStatus("idle","Cleared.");
   refreshTools();
 }}
+
 
 function currentPayload() {{
   const model = document.getElementById("voice").value || "";
   const text = document.getElementById("text").value || "";
   const basename = document.getElementById("basename").value || null;
+
   const lengthScaleRaw = document.getElementById("lengthScale").value;
+  const pauseRaw = document.getElementById("pauseBetweenLines").value;
+
   const payload = {{
     model: model,
     text: text,
     basename: basename
   }};
+
   if (lengthScaleRaw) payload.length_scale = parseFloat(lengthScaleRaw);
+
+  // Always send pause_between_lines_ms as an int (0/200/300/500/800)
+  // Backward compatible: server ignores it if not implemented; your server now supports it.
+  payload.pause_between_lines_ms = parseInt(pauseRaw || "0", 10);
+
   return payload;
 }}
 
@@ -599,7 +836,6 @@ async function convert() {{
   document.getElementById("btnConvert").disabled = true;
   setStatus("idle","Converting...");
 
-  // POST /tts
   const r = await fetch("/tts", {{
     method: "POST",
     headers: {{
@@ -619,7 +855,6 @@ async function convert() {{
   const data = await r.json();
   lastResult = data;
 
-  // Fetch MP3 as blob (download endpoint requires header)
   const mp3Resp = await fetch("/download/" + data.filename, {{
     headers: {{ "X-API-Key": key }}
   }});
@@ -641,11 +876,12 @@ async function convert() {{
 
   pushHistory({{
     ts: Date.now(),
-    filename: data.filename,
-    model: data.model,
-    basename: data.basename,
-    textPreview: (payload.text || "").slice(0, 180),
-    length_scale: payload.length_scale || null
+  filename: data.filename,
+  model: data.model,
+  basename: data.basename,
+  textPreview: (payload.text || "").slice(0, 180),
+  length_scale: payload.length_scale || null,
+  pause_between_lines_ms: payload.pause_between_lines_ms || 0
   }});
 
   document.getElementById("btnConvert").disabled = false;
@@ -722,6 +958,8 @@ function applyPreset() {{
   document.getElementById("basename").value = p.basename || "";
   document.getElementById("text").value = p.text || "";
   document.getElementById("lengthScale").value = p.lengthScale || "";
+  document.getElementById("pauseBetweenLines").value =
+  (it.pause_between_lines_ms != null) ? String(it.pause_between_lines_ms) : "300";
 
   setStatus("good","Preset applied: " + p.name);
   refreshTools();
@@ -739,7 +977,6 @@ function savePreset() {{
   }};
 
   const presets = getPresets();
-  // overwrite if same name
   const existing = presets.findIndex(x => x.name === name);
   if (existing >= 0) presets[existing] = p;
   else presets.unshift(p);
@@ -779,7 +1016,6 @@ function saveHistory(items) {{
 function pushHistory(item) {{
   const h = getHistory();
   h.unshift(item);
-  // cap
   if (h.length > 50) h.length = 50;
   saveHistory(h);
 }}
@@ -833,7 +1069,6 @@ function historyLoad(idx) {{
   if (!it) return;
 
   document.querySelector('.tab[data-tab="convert"]').click();
-  // Try to set voice to match
   const voiceSel = document.getElementById("voice");
   if (voiceSel && [...voiceSel.options].some(o => o.value === it.model)) {{
     voiceSel.value = it.model;
