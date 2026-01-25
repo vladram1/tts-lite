@@ -1,55 +1,55 @@
-# Importaciones necesarias para el funcionamiento de la API
-import os  # Para acceso a variables de entorno
-import re  # Para expresiones regulares (validación de nombres de archivo)
-import subprocess  # Para ejecutar comandos externos (piper y ffmpeg)
+# Required imports for the API
+import os  # For environment variable access
+import re  # For regular expressions (filename validation)
+import subprocess  # For executing external commands (piper and ffmpeg)
 import time
 import zipfile
-import uuid  # Para generar IDs únicos para archivos
+import uuid  # For generating unique IDs for files
 
-from pathlib import Path  # Para manejo de rutas de archivos
-from typing import Optional, List, Dict, Any  # Para tipos opcionales en Python
-from fastapi import FastAPI, HTTPException, Header, BackgroundTasks  # Framework web y manejo de errores HTTP
-from fastapi.responses import HTMLResponse, FileResponse  # Respuestas HTML y de archivos
-from pydantic import BaseModel, Field  # Validación de modelos de datos
+from pathlib import Path  # For file path handling
+from typing import Optional, List, Dict, Any  # For optional types in Python
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks  # Web framework and HTTP error handling
+from fastapi.responses import HTMLResponse, FileResponse  # HTML and file responses
+from pydantic import BaseModel, Field  # Data model validation
 
 # =========================
-# Configuración (paths/env)
+# Configuration (paths/env)
 # =========================
 
-# Configuración de directorios desde variables de entorno (con valores por defecto)
-# PIPER_VOICES_DIR: Directorio donde se almacenan los modelos de voz (.onnx)
+# Directory configuration from environment variables (with default values)
+# PIPER_VOICES_DIR: Directory where voice models (.onnx) are stored
 PIPER_VOICES_DIR = Path(os.environ.get("PIPER_VOICES_DIR", "/data/piper_voices"))
-# OUT_DIR: Directorio donde se guardan los archivos MP3 finales
+# OUT_DIR: Directory where final MP3 files are saved
 OUT_DIR = Path(os.environ.get("TTS_OUTPUT_DIR", "/data/output"))
-# TMP_DIR: Directorio temporal para archivos WAV intermedios
+# TMP_DIR: Temporary directory for intermediate WAV files
 TMP_DIR = Path(os.environ.get("TTS_TMP_DIR", "/data/tmp"))
-# PUBLIC_BASE_URL: URL base pública para generar enlaces de descarga
+# PUBLIC_BASE_URL: Public base URL for generating download links
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8080")
-# API_KEY: Clave de API para autenticación (vacía = modo desarrollo sin autenticación)
+# API_KEY: API key for authentication (empty = development mode without authentication)
 API_KEY = os.environ.get("TTS_API_KEY", "")
 
-# Crear los directorios si no existen
+# Create directories if they don't exist
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-# Para concatenar WAV con precisión (y que FFmpeg concat funcione sin sorpresas),
-# normalizamos todos los segmentos a un formato fijo.
-# Puedes ajustar estos defaults con env vars si quieres:
+# To concatenate WAV files with precision (and so FFmpeg concat works without surprises),
+# we normalize all segments to a fixed format.
+# You can adjust these defaults with env vars if you want:
 #   TTS_WAV_SR=22050  (sample rate)
 #   TTS_WAV_CH=1      (channels)
 TARGET_SR = int(os.environ.get("TTS_WAV_SR", "22050"))
 TARGET_CH = int(os.environ.get("TTS_WAV_CH", "1"))
 
-# Expresión regular para sanitizar nombres de archivo (solo permite letras, números, puntos, guiones y guiones bajos)
+# Regular expression to sanitize filenames (only allows letters, numbers, dots, hyphens and underscores)
 SAFE_NAME = re.compile(r"[^a-zA-Z0-9._-]+")
 
-# Inicialización de la aplicación FastAPI
+# FastAPI application initialization
 app = FastAPI(title="TTS Lite (Piper)")
 
 BATCH_JOBS: Dict[str, Dict[str, Any]] = {}
 
 # ====================================
-# Auth helper (X-API-Key) (no cambia)
+# Auth helper (X-API-Key) (unchanged)
 # ====================================
 
 def require_api_key(x_api_key: Optional[str]):
@@ -60,12 +60,12 @@ def require_api_key(x_api_key: Optional[str]):
         raise HTTPException(status_code=401, detail="Unauthorized (missing or invalid X-API-Key)")
 
 # ===========================================
-# Helpers de ejecución (piper/ffmpeg) + WAV
+# Execution helpers (piper/ffmpeg) + WAV
 # ===========================================
 
 def _run(cmd: list[str], *, input_bytes: Optional[bytes] = None, err_label: str = "command"):
     """
-    Ejecuta un comando externo y convierte errores en HTTP 500 con stderr.
+    Executes an external command and converts errors to HTTP 500 with stderr.
     """
     try:
         subprocess.run(
@@ -83,7 +83,7 @@ def _run(cmd: list[str], *, input_bytes: Optional[bytes] = None, err_label: str 
 
 def _piper_to_wav(model_path: Path, text: str, wav_out: Path, length_scale: Optional[float]):
     """
-    Ejecuta Piper: texto -> WAV.
+    Execute Piper: text -> WAV.
     """
     cmd = ["python", "-m", "piper", "--model", str(model_path), "--output_file", str(wav_out)]
     if length_scale is not None:
@@ -92,7 +92,7 @@ def _piper_to_wav(model_path: Path, text: str, wav_out: Path, length_scale: Opti
 
 def _normalize_wav(wav_in: Path, wav_out: Path):
     """
-    Normaliza WAV a SR/CH/PCM fijo para concatenación estable.
+    Normalizes WAV to fixed SR/CH/PCM for stable concatenation.
     """
     _run(
         [
@@ -108,7 +108,7 @@ def _normalize_wav(wav_in: Path, wav_out: Path):
 
 def _make_silence_wav(wav_out: Path, duration_ms: int):
     """
-    Genera un WAV de silencio con duración EXACTA (ms), SR/CH/PCM fijo.
+    Generate a silence WAV with the exact duration (ms), SR/CH/PCM fixed.
     """
     dur = max(int(duration_ms), 0) / 1000.0
     channel_layout = "mono" if TARGET_CH == 1 else "stereo"
@@ -128,8 +128,8 @@ def _make_silence_wav(wav_out: Path, duration_ms: int):
 
 def _concat_wavs(wav_paths: list[Path], wav_out: Path):
     """
-    Concatena WAVs en orden usando concat demuxer.
-    Requiere que todos tengan el mismo formato (por eso normalizamos).
+    Concatenates WAVs in order using concat demuxer.
+    Requires all to have the same format (that's why we normalize).
     """
     list_file = wav_out.with_suffix(".concat.txt")
     lines = [f"file '{str(p)}'\n" for p in wav_paths]
@@ -154,10 +154,10 @@ def _concat_wavs(wav_paths: list[Path], wav_out: Path):
 # =========================
 
 class TTSRequest(BaseModel):
-    model: str = Field(..., description="Model filename in piper_voices dir (must end with .onnx)")  # Nombre del archivo del modelo de voz (.onnx)
-    text: str = Field(..., min_length=1, max_length=8000)  # Texto a convertir (entre 1 y 8000 caracteres)
-    basename: Optional[str] = Field(None, description="Output filename base (optional)")  # Nombre base opcional para el archivo de salida
-    length_scale: Optional[float] = Field(None, ge=0.5, le=2.0)  # Velocidad de habla opcional (0.5 a 2.0, donde 1.0 es normal)
+    model: str = Field(..., description="Model filename in piper_voices dir (must end with .onnx)")  # Voice model filename (.onnx)
+    text: str = Field(..., min_length=1, max_length=8000)  # Text to convert (between 1 and 8000 characters)
+    basename: Optional[str] = Field(None, description="Output filename base (optional)")  # Optional base name for output file
+    length_scale: Optional[float] = Field(None, ge=0.5, le=2.0)  # Optional speech speed (0.5 to 2.0, where 1.0 is normal)
     mp3_quality: Optional[int] = Field(None, ge=0, le=9, description="MP3 VBR quality for libmp3lame (-q:a). 0 best, 9 smallest.")
     volume_pct: Optional[int] = Field(None, ge=10, le=300, description="Output volume percent (100 = unchanged).")
     pitch_pct: Optional[int] = Field(None, ge=50, le=150, description="Pitch percent (100 = unchanged).")
@@ -185,7 +185,7 @@ class BatchRequest(BaseModel):
     params: Optional[BatchParams] = None
     make_srt: Optional[bool] = False
     make_zip: Optional[bool] = True
-    async_mode: Optional[bool] = False  # si true -> job_id
+    async_mode: Optional[bool] = False  # if true -> job_id
 
 class BatchFileResult(BaseModel):
     basename: str
@@ -200,7 +200,7 @@ class BatchResponse(BaseModel):
     zip_download_url: Optional[str] = None  
 
 # =========================
-# Endpoints API
+# API Endpoints
 # =========================
 
 def _run_one_tts_like_request(model: str, text: str, basename: str, params: Optional[BatchParams]) -> Dict[str, str]:
@@ -215,8 +215,8 @@ def _run_one_tts_like_request(model: str, text: str, basename: str, params: Opti
         pitch_pct=(params.pitch_pct if params else None),
     )
 
-    # NO llamar al endpoint /tts desde aquí.
-    # Llamar al core (lo creamos abajo).
+    # DO NOT call the /tts endpoint from here.
+    # Call the core function (created below).
     return tts_core(req)
 
 
@@ -243,27 +243,27 @@ def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
     return tts_core(req)
 
 def tts_core(req: TTSRequest) -> Dict[str, str]:
-    # Validación: el modelo debe terminar en .onnx
+    # Validation: model must end with .onnx
     if not req.model.endswith(".onnx"):
         raise HTTPException(status_code=400, detail="model must end with .onnx")
 
-    # Validación de ruta del modelo para prevenir path traversal attacks
+    # Model path validation to prevent path traversal attacks
     model_path = (PIPER_VOICES_DIR / req.model).resolve()
     if not str(model_path).startswith(str(PIPER_VOICES_DIR.resolve())):
         raise HTTPException(status_code=400, detail="Invalid model path")
     if not model_path.exists():
         raise HTTPException(status_code=404, detail=f"Model not found: {req.model}")
 
-    # Generar nombre base del archivo
+    # Generate base filename
     base = req.basename or f"tts_{uuid.uuid4().hex[:10]}"
     base = SAFE_NAME.sub("_", base).strip("_")
 
-    # Rutas de salida
+    # Output paths
     wav_path = TMP_DIR / f"{base}.wav"
     mp3_path = OUT_DIR / f"{base}.mp3"
 
-    # Regla: si pause_between_lines_ms está definido y hay múltiples líneas,
-    # NO hacemos MP3 por segmentos. Hacemos WAV por línea + silencios + concat WAV + 1 solo encode.
+    # Rule: if pause_between_lines_ms is defined and there are multiple lines,
+    # we do NOT make MP3 by segments. We make WAV per line + silences + concat WAV + 1 single encode.
     multiline = "\n" in req.text
     pause_ms = int(req.pause_between_lines_ms or 0)
 
@@ -278,7 +278,7 @@ def tts_core(req: TTSRequest) -> Dict[str, str]:
                 line = line.strip()
                 is_last = (i == len(lines) - 1)
 
-                # 1) Si hay texto en la línea: generar WAV por línea
+                # 1) If there is text in the line: generate WAV per line
                 if line:
                     raw_wav = TMP_DIR / f"{base}_seg_{i:03d}.raw.wav"
                     norm_wav = TMP_DIR / f"{base}_seg_{i:03d}.wav"
@@ -287,7 +287,7 @@ def tts_core(req: TTSRequest) -> Dict[str, str]:
                     _normalize_wav(raw_wav, norm_wav)
                     parts.append(norm_wav)
 
-                # 2) Insertar silencio exacto entre líneas (aunque la línea sea vacía)
+                # 2) Insert exact silence between lines (even if the line is empty)
                 if not is_last and pause_ms > 0:
                     sil_wav = TMP_DIR / f"{base}_sil_{i:03d}.wav"
                     _make_silence_wav(sil_wav, pause_ms)
@@ -297,16 +297,16 @@ def tts_core(req: TTSRequest) -> Dict[str, str]:
             if not parts:
                 raise HTTPException(status_code=400, detail="Text contains no speakable lines.")
 
-            # 3) Concat WAVs (texto + silencios) a un solo WAV final
+            # 3) Concat WAVs (text + silences) to a single final WAV
             _concat_wavs(parts, wav_path)
             tmp_created.append(wav_path)
 
         else:
-            # Comportamiento original: Piper sobre todo el texto en un solo WAV
+            # Original behavior: Piper on entire text in a single WAV
             _piper_to_wav(model_path, req.text, wav_path, req.length_scale)
             tmp_created.append(wav_path)
 
-        # 4) Encode MP3 UNA sola vez
+        # 4) Encode MP3 ONCE
         q = int(req.mp3_quality if req.mp3_quality is not None else 3)
         vol_pct = int(req.volume_pct if req.volume_pct is not None else 100)
         pitch_pct = int(req.pitch_pct if req.pitch_pct is not None else 100)
@@ -349,7 +349,7 @@ def tts_core(req: TTSRequest) -> Dict[str, str]:
         _run(ffmpeg_cmd, err_label="ffmpeg(mp3)")
 
     finally:
-        # Limpiar temporales (WAVs intermedios)
+        # Clean up temporary files (intermediate WAVs)
         for p in tmp_created:
             p.unlink(missing_ok=True)
 
@@ -426,7 +426,7 @@ def batch(req: BatchRequest, background_tasks: BackgroundTasks, x_api_key: Optio
         background_tasks.add_task(_batch_worker, job_id, req)
         return BatchResponse(job_id=job_id, status="queued")
 
-    # sync mode: correr ahora y devolver
+    # sync mode: run now and return
     _batch_worker(job_id, req)
     job = BATCH_JOBS[job_id]
     return BatchResponse(
@@ -457,7 +457,7 @@ def batch_status(job_id: str, x_api_key: Optional[str] = Header(default=None)):
 def download(filename: str, x_api_key: Optional[str] = Header(default=None)):
     require_api_key(x_api_key)
 
-    # Validación básica: no permitir barras en el nombre y debe terminar en .mp3
+    # Basic validation: do not allow slashes in the name and must end with .mp3
     if "/" in filename or "\\" in filename or not filename.endswith(".mp3"):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
@@ -486,38 +486,45 @@ def download_zip(filename: str, x_api_key: Optional[str] = Header(default=None))
 
 
 # =========================
-# UI embebida (igual por ahora)
+# Embedded UI (unchanged for now)
 # =========================
 
 UI_HTML = rf"""
 <!doctype html>
 <html>
 <head>
+  <!-- Meta tags for character encoding and responsive design -->
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>TTS Lite</title>
   <style>
+    /* CSS Variables: Color scheme for dark theme UI */
+    /* Adjust these colors to customize the UI appearance */
     :root {{
-      --bg: #0b0f17;
-      --card: #121a27;
-      --muted: #92a2bd;
-      --text: #e7eefc;
-      --accent: #7aa2ff;
-      --border: #22324a;
-      --good: #40c057;
-      --bad: #ff6b6b;
+      --bg: #142237;           /* Main background color (used in body gradient) */
+      --card: #121a27;         /* Card/container background (darker than bg) */
+      --muted: #fbfdff;        /* Muted text color (labels, secondary text, placeholders) */
+      --text: #fdfdfd;         /* Primary text color (main content, headings) */
+      --accent: #7aa2ff;       /* Accent color (active tabs, primary buttons, highlights) */
+      --border: #22324a;       /* Border color (cards, inputs, dividers) */
+      --good: #40c057;         /* Success/positive color (good status badges) */
+      --bad: #ff6b6b;          /* Error/negative color (bad status badges, danger buttons) */
     }}
+    /* Main body styling with gradient background */
     body {{
       margin: 0; padding: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
       background: radial-gradient(1200px 600px at 20% 0%, #101a2d, var(--bg));
       color: var(--text);
     }}
+    /* Container wrapper with max width for centered layout */
     .wrap {{ max-width: 1100px; margin: 0 auto; padding: 24px; }}
+    /* Top header section with brand and base URL */
     .top {{
       display:flex; gap:14px; align-items:center; justify-content:space-between; flex-wrap:wrap;
       margin-bottom: 14px;
     }}
+    /* Brand section with title and subtitle */
     .brand {{
       display:flex; flex-direction:column;
     }}
@@ -529,6 +536,7 @@ UI_HTML = rf"""
       background: rgba(255,255,255,0.03); color: var(--muted);
       font-size: 12px;
     }}
+    /* Grid layout: main content area (1.2fr) and sidebar (0.8fr) */
     .grid {{
       display:grid; grid-template-columns: 1.2fr 0.8fr; gap: 16px;
     }}
@@ -542,6 +550,7 @@ UI_HTML = rf"""
       padding: 16px;
       box-shadow: 0 10px 30px rgba(0,0,0,0.25);
     }}
+    /* Tab navigation container */
     .tabs {{
       display:flex; gap: 8px; flex-wrap:wrap;
       margin-bottom: 12px;
@@ -555,6 +564,7 @@ UI_HTML = rf"""
       user-select:none;
       font-size: 13px;
     }}
+    /* Active tab styling with accent color */
     .tab.active {{
       border-color: rgba(122,162,255,0.55);
       background: rgba(122,162,255,0.15);
@@ -571,9 +581,12 @@ UI_HTML = rf"""
       outline: none;
       box-sizing: border-box;
     }}
+    /* Textarea specific styling with minimum height */
     textarea {{ min-height: 220px; resize: vertical; }}
+    /* Row container for horizontal form layouts */
     .row {{ display:flex; gap: 10px; flex-wrap:wrap; }}
-    .row > .col {{ flex: 1; min-width: 220px; }}
+    .row > .col {{ flex: 1;       min-width: 220px; }}
+    /* Button row container for action buttons */
     .btnrow {{ display:flex; gap: 10px; flex-wrap: wrap; align-items:center; margin-top: 12px; }}
     button {{
       border: 1px solid rgba(122,162,255,0.55);
@@ -585,6 +598,7 @@ UI_HTML = rf"""
       font-weight: 600;
       letter-spacing: 0.2px;
     }}
+    /* Secondary button styling with muted colors */
     button.secondary {{
       border-color: var(--border);
       background: rgba(255,255,255,0.03);
@@ -596,6 +610,7 @@ UI_HTML = rf"""
       background: rgba(255,107,107,0.12);
       color: var(--text);
     }}
+    /* Disabled button styling */
     button:disabled {{
       opacity: 0.6;
       cursor: not-allowed;
@@ -603,8 +618,9 @@ UI_HTML = rf"""
     .status {{
       font-size: 12px; color: var(--muted);
       margin-top: 10px;
-      display:flex; gap: 10px; align-items:center; flex-wrap:wrap;
+      display:flex; gap: 10px; align-items:center;       flex-wrap:wrap;
     }}
+    /* Status badge styling */
     .badge {{
       font-size: 12px; padding: 4px 8px; border-radius: 999px;
       border: 1px solid var(--border); color: var(--muted);
@@ -615,6 +631,7 @@ UI_HTML = rf"""
       display:flex; flex-direction:column; gap: 10px;
       max-height: 520px; overflow:auto; padding-right: 6px;
     }}
+    /* History item card styling */
     .hitem {{
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -625,7 +642,9 @@ UI_HTML = rf"""
       display:flex; gap: 10px; flex-wrap:wrap; align-items:center; justify-content:space-between;
       margin-bottom: 8px;
     }}
+    /* Left side of history item metadata */
     .hitem .meta .left {{ display:flex; gap: 10px; flex-wrap:wrap; align-items:center; }}
+    /* Code/inline badge styling in history items */
     .hitem .meta code {{
       font-size: 12px;
       color: var(--muted);
@@ -638,6 +657,7 @@ UI_HTML = rf"""
     .mono {{
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
     }}
+    /* Copy box for displaying JSON/curl commands */
     .copybox {{
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -654,20 +674,27 @@ UI_HTML = rf"""
   </style>
 </head>
 <body>
+  <!-- Main page wrapper -->
   <div class="wrap">
+    <!-- Top header section -->
     <div class="top">
+      <!-- Brand section with title and description -->
       <div class="brand">
         <h1>TTS Lite</h1>
         <div class="sub">Internal, single-user TTS (Piper) • HTTPS via HAProxy • API key protected</div>
       </div>
+      <!-- Base URL display pill -->
       <div class="pill">
         <span>Base URL:</span>
         <span class="mono">{PUBLIC_BASE_URL}</span>
       </div>
     </div>
 
+    <!-- Main content grid: left side (forms) and right side (info) -->
     <div class="grid">
+      <!-- Left card: Main interaction area -->
       <div class="card">
+        <!-- Tab navigation: Convert, Batch, Presets, History, Tools -->
         <div class="tabs">
           <div class="tab active" data-tab="convert">Convert</div>
           <div class="tab" data-tab="batch">Batch</div>
@@ -676,7 +703,9 @@ UI_HTML = rf"""
           <div class="tab" data-tab="tools">Tools</div>
         </div>
 
+        <!-- Convert tab: Main TTS conversion form -->
         <div id="tab-convert">
+          <!-- API Key and Voice Model selection row -->
           <div class="row">
             <div class="col">
               <label>API Key (X-API-Key)</label>
@@ -688,6 +717,7 @@ UI_HTML = rf"""
             </div>
           </div>
 
+        <!-- MP3 Quality selection -->
         <div class="row" style="margin-top:10px">
           <div class="col">
             <label>MP3 Quality (VBR)</label>
@@ -706,6 +736,7 @@ UI_HTML = rf"""
            </div>
         </div>
         
+        <!-- Volume adjustment selection -->
         <div class="row" style="margin-top:10px">
           <div class="col">
             <label>Volume (%)</label>
@@ -732,6 +763,7 @@ UI_HTML = rf"""
          </div>
        </div>
 
+        <!-- Filename, Speed, and Pause settings row -->
         <div class="row" style="margin-top:10px">
           <div class="col">
             <label>Filename (optional)</label>
@@ -798,7 +830,9 @@ UI_HTML = rf"""
           </div>
         </div>
 
+        <!-- Batch tab: Process multiple texts at once -->
         <div id="tab-batch" style="display:none">
+          <!-- Batch prefix and options row -->
           <div class="row">
             <div class="col">
               <label>Basename prefix</label>
@@ -823,24 +857,29 @@ UI_HTML = rf"""
             </div>
           </div>
 
+          <!-- Batch text input: Multiple blocks separated by blank lines or --- -->
           <div style="margin-top:10px">
-            <label>Batch blocks (separate blocks by blank line or ---)</label>
+            <label>Batch blocks (separate blocks by blank line)</label>
             <textarea id="batchText" placeholder="Block 1 line 1&#10;Block 1 line 2&#10;&#10;---&#10;Block 2 line 1&#10;Block 2 line 2"></textarea>
           </div>
 
+          <!-- Batch action buttons -->
           <div class="btnrow">
             <button id="btnBatch" onclick="generateBatch()">Generate Batch</button>
             <button class="secondary" onclick="clearBatch()">Clear</button>
           </div>
 
+          <!-- Batch status indicator -->
           <div class="status">
             <span id="batchStatusBadge" class="badge">idle</span>
             <span id="batchStatusText" class="small">Ready.</span>
           </div>
 
+          <!-- Batch results container: Shows generated files and ZIP download -->
           <div id="batchResults" class="history" style="margin-top:12px"></div>
         </div>
 
+        <!-- Presets tab: Save and load conversion presets -->
         <div id="tab-presets" style="display:none">
           <div class="row">
             <div class="col">
@@ -898,6 +937,7 @@ UI_HTML = rf"""
         </div>
       </div>
 
+      <!-- Right sidebar: Help and information card -->
       <div class="card">
         <label class="small">Quick start</label>
         <div class="small" style="line-height:1.5">
@@ -928,16 +968,22 @@ UI_HTML = rf"""
   </div>
 
 <script>
+// JavaScript: UI interaction and API communication logic
+
+// Base URL for API calls (replaced from Python)
 const BASE = "{PUBLIC_BASE_URL}";
+// Store last conversion result and blob URL for preview/download
 let lastResult = null;
 let lastBlobUrl = null;
 
+// localStorage keys for persisting user data (versioned for future migrations)
 const LS_KEYS = {{
   presets: "ttsLite.presets.v1",
   history: "ttsLite.history.v1",
   apiKey:  "ttsLite.apiKey.v1",
 }};
 
+// Default presets loaded if user has no saved presets
 const defaultPresets = [
   {{
     name: "IG Hook (short)",
@@ -988,6 +1034,7 @@ function tabsInit() {{
   }});
 }}
 
+// Get API key from input field
 function getApiKey() {{
   return document.getElementById("apiKey").value;
 }}
@@ -997,6 +1044,7 @@ function persistApiKey() {{
   if (k) localStorage.setItem(LS_KEYS.apiKey, k);
 }}
 
+// Restore API key from localStorage on page load
 function restoreApiKey() {{
   const k = localStorage.getItem(LS_KEYS.apiKey);
   if (k) document.getElementById("apiKey").value = k;
@@ -1027,6 +1075,7 @@ async function loadVoices() {{
   refreshTools();
 }}
 
+// Clear all form fields and reset to defaults
 function clearText() {{
   document.getElementById("text").value = "";
   document.getElementById("basename").value = "";
@@ -1070,6 +1119,8 @@ function currentPayload() {{
   return payload;
 }}
 
+// Update Tools tab with current payload JSON and curl command
+// Called when form values change
 function refreshTools() {{
   const payload = currentPayload();
   document.getElementById("payloadBox").textContent = JSON.stringify(payload, null, 2);
@@ -1083,6 +1134,12 @@ function refreshTools() {{
   document.getElementById("curlBox").textContent = curl;
 }}
 
+// Main conversion function: sends text to TTS API and handles response
+// 1. Validates API key and fields
+// 2. Sends POST request to /tts
+// 3. Downloads generated MP3 as blob
+// 4. Shows preview in audio player
+// 5. Saves to history
 async function convert() {{
   const key = getApiKey();
   if (!key) {{ setStatus("bad","Missing API key."); return; }}
