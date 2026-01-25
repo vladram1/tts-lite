@@ -2,11 +2,13 @@
 import os  # Para acceso a variables de entorno
 import re  # Para expresiones regulares (validación de nombres de archivo)
 import subprocess  # Para ejecutar comandos externos (piper y ffmpeg)
+import time
+import zipfile
 import uuid  # Para generar IDs únicos para archivos
-from pathlib import Path  # Para manejo de rutas de archivos
-from typing import Optional  # Para tipos opcionales en Python
 
-from fastapi import FastAPI, HTTPException, Header  # Framework web y manejo de errores HTTP
+from pathlib import Path  # Para manejo de rutas de archivos
+from typing import Optional, List, Dict, Any  # Para tipos opcionales en Python
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks  # Framework web y manejo de errores HTTP
 from fastapi.responses import HTMLResponse, FileResponse  # Respuestas HTML y de archivos
 from pydantic import BaseModel, Field  # Validación de modelos de datos
 
@@ -43,6 +45,8 @@ SAFE_NAME = re.compile(r"[^a-zA-Z0-9._-]+")
 
 # Inicialización de la aplicación FastAPI
 app = FastAPI(title="TTS Lite (Piper)")
+
+BATCH_JOBS: Dict[str, Dict[str, Any]] = {}
 
 # ====================================
 # Auth helper (X-API-Key) (no cambia)
@@ -157,11 +161,6 @@ class TTSRequest(BaseModel):
     mp3_quality: Optional[int] = Field(None, ge=0, le=9, description="MP3 VBR quality for libmp3lame (-q:a). 0 best, 9 smallest.")
     volume_pct: Optional[int] = Field(None, ge=10, le=300, description="Output volume percent (100 = unchanged).")
     pitch_pct: Optional[int] = Field(None, ge=50, le=150, description="Pitch percent (100 = unchanged).")
-
-
-    # NUEVO (backward compatible):
-    # pause_between_lines_ms: pausa EXACTA entre líneas, tipo ttsmaker
-    # Si se envía y el texto es multiline (\n), se sintetiza por línea y se concatena WAV+silencio.
     pause_between_lines_ms: Optional[int] = Field(
         None,
         ge=0,
@@ -169,9 +168,57 @@ class TTSRequest(BaseModel):
         description="Exact pause inserted between lines (ms). If provided and text is multiline, TTS runs per line and concatenates WAV + silence, then encodes once.",
     )
 
+class BatchItem(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8000)
+
+class BatchParams(BaseModel):
+    pause_between_lines_ms: Optional[int] = Field(None, ge=0, le=800)
+    length_scale: Optional[float] = Field(None, ge=0.5, le=2.0)
+    mp3_quality: Optional[int] = Field(None, ge=0, le=9)
+    volume_pct: Optional[int] = Field(None, ge=10, le=300)
+    pitch_pct: Optional[int] = Field(None, ge=50, le=150)
+
+class BatchRequest(BaseModel):
+    model: str
+    items: List[BatchItem]
+    basename_prefix: Optional[str] = Field("batch", description="Prefix for generated files")
+    params: Optional[BatchParams] = None
+    make_srt: Optional[bool] = False
+    make_zip: Optional[bool] = True
+    async_mode: Optional[bool] = False  # si true -> job_id
+
+class BatchFileResult(BaseModel):
+    basename: str
+    filename: str
+    download_url: str
+
+class BatchResponse(BaseModel):
+    job_id: Optional[str] = None
+    status: str
+    results: List[BatchFileResult] = []
+    zip_filename: Optional[str] = None
+    zip_download_url: Optional[str] = None  
+
 # =========================
 # Endpoints API
 # =========================
+
+def _run_one_tts_like_request(model: str, text: str, basename: str, params: Optional[BatchParams]) -> Dict[str, str]:
+    req = TTSRequest(
+        model=model,
+        text=text,
+        basename=basename,
+        length_scale=(params.length_scale if params else None),
+        pause_between_lines_ms=(params.pause_between_lines_ms if params else None),
+        mp3_quality=(params.mp3_quality if params else None),
+        volume_pct=(params.volume_pct if params else None),
+        pitch_pct=(params.pitch_pct if params else None),
+    )
+
+    # NO llamar al endpoint /tts desde aquí.
+    # Llamar al core (lo creamos abajo).
+    return tts_core(req)
+
 
 @app.get("/health")
 def health():
@@ -193,7 +240,9 @@ def voices(x_api_key: Optional[str] = Header(default=None)):
 @app.post("/tts")
 def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
     require_api_key(x_api_key)
+    return tts_core(req)
 
+def tts_core(req: TTSRequest) -> Dict[str, str]:
     # Validación: el modelo debe terminar en .onnx
     if not req.model.endswith(".onnx"):
         raise HTTPException(status_code=400, detail="model must end with .onnx")
@@ -258,46 +307,46 @@ def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
             tmp_created.append(wav_path)
 
         # 4) Encode MP3 UNA sola vez
-         q = int(req.mp3_quality if req.mp3_quality is not None else 3)
-         vol_pct = int(req.volume_pct if req.volume_pct is not None else 100)
-         pitch_pct = int(req.pitch_pct if req.pitch_pct is not None else 100)
+        q = int(req.mp3_quality if req.mp3_quality is not None else 3)
+        vol_pct = int(req.volume_pct if req.volume_pct is not None else 100)
+        pitch_pct = int(req.pitch_pct if req.pitch_pct is not None else 100)
 
-         filters = []
+        filters = []
 
-         # volume
-         if vol_pct != 100:
-             filters.append(f"volume={vol_pct/100.0:.3f}")
+        # volume
+        if vol_pct != 100:
+            filters.append(f"volume={vol_pct/100.0:.3f}")
 
-         # pitch (keep duration roughly the same by compensating tempo)
-         if pitch_pct != 100:
-             pitch = pitch_pct / 100.0
-             tempo = 1.0 / pitch
-             # atempo supports 0.5-2.0 per filter. clamp by chaining if needed.
-             if tempo < 0.5 or tempo > 2.0:
-                 # chain multiple atempo filters to keep each within range
-                 tempos = []
-                 t = tempo
-                 while t < 0.5:
-                     tempos.append(0.5)
-                     t /= 0.5
-                 while t > 2.0:
-                     tempos.append(2.0)
-                     t /= 2.0
-                 tempos.append(t)
-                 atempo_chain = ",".join([f"atempo={x:.6f}" for x in tempos])
-             else:
-                 atempo_chain = f"atempo={tempo:.6f}"
+        # pitch (keep duration roughly the same by compensating tempo)
+        if pitch_pct != 100:
+            pitch = pitch_pct / 100.0
+            tempo = 1.0 / pitch
+            # atempo supports 0.5-2.0 per filter. clamp by chaining if needed.
+            if tempo < 0.5 or tempo > 2.0:
+                # chain multiple atempo filters to keep each within range
+                tempos = []
+                t = tempo
+                while t < 0.5:
+                    tempos.append(0.5)
+                    t /= 0.5
+                while t > 2.0:
+                    tempos.append(2.0)
+                    t /= 2.0
+                tempos.append(t)
+                atempo_chain = ",".join([f"atempo={x:.6f}" for x in tempos])
+            else:
+                atempo_chain = f"atempo={tempo:.6f}"
 
-             filters.append(
-                 f"asetrate={TARGET_SR}*{pitch:.6f},aresample={TARGET_SR},{atempo_chain}"
-             )
+            filters.append(
+                f"asetrate={TARGET_SR}*{pitch:.6f},aresample={TARGET_SR},{atempo_chain}"
+            )
 
-         ffmpeg_cmd = ["ffmpeg", "-y", "-i", str(wav_path)]
-         if filters:
-             ffmpeg_cmd += ["-filter:a", ",".join(filters)]
-         ffmpeg_cmd += ["-codec:a", "libmp3lame", "-q:a", str(q), str(mp3_path)]
+        ffmpeg_cmd = ["ffmpeg", "-y", "-i", str(wav_path)]
+        if filters:
+            ffmpeg_cmd += ["-filter:a", ",".join(filters)]
+        ffmpeg_cmd += ["-codec:a", "libmp3lame", "-q:a", str(q), str(mp3_path)]
 
-         _run(ffmpeg_cmd, err_label="ffmpeg(mp3)")
+        _run(ffmpeg_cmd, err_label="ffmpeg(mp3)")
 
     finally:
         # Limpiar temporales (WAVs intermedios)
@@ -311,6 +360,98 @@ def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
         "download_url": f"{PUBLIC_BASE_URL}/download/{filename}",
         "model": req.model,
     }
+
+def _batch_worker(job_id: str, req: BatchRequest):
+    try:
+        BATCH_JOBS[job_id]["status"] = "running"
+        results: List[Dict[str, str]] = []
+
+        prefix = SAFE_NAME.sub("_", (req.basename_prefix or "batch")).strip("_") or "batch"
+
+        for i, item in enumerate(req.items, start=1):
+            base = f"{prefix}_{i:03d}"
+            out = _run_one_tts_like_request(req.model, item.text, base, req.params)
+            results.append({
+                "basename": out["basename"],
+                "filename": out["filename"],
+                "download_url": out["download_url"],
+            })
+
+        zip_filename = None
+        zip_url = None
+
+        if req.make_zip:
+            zip_filename = f"{prefix}_{job_id[:8]}.zip"
+            zip_path = OUT_DIR / zip_filename
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                for r in results:
+                    z.write(OUT_DIR / r["filename"], arcname=r["filename"])
+            zip_url = f"{PUBLIC_BASE_URL}/downloadzip/{zip_filename}"
+
+        BATCH_JOBS[job_id]["status"] = "done"
+        BATCH_JOBS[job_id]["results"] = results
+        BATCH_JOBS[job_id]["zip_filename"] = zip_filename
+        BATCH_JOBS[job_id]["zip_download_url"] = zip_url
+
+    except Exception as e:
+        BATCH_JOBS[job_id]["status"] = "error"
+        BATCH_JOBS[job_id]["error"] = str(e)
+
+
+@app.post("/batch", response_model=BatchResponse)
+def batch(req: BatchRequest, background_tasks: BackgroundTasks, x_api_key: Optional[str] = Header(default=None)):
+    require_api_key(x_api_key)
+
+    if not req.model.endswith(".onnx"):
+        raise HTTPException(status_code=400, detail="model must end with .onnx")
+
+    model_path = (PIPER_VOICES_DIR / req.model).resolve()
+    if not str(model_path).startswith(str(PIPER_VOICES_DIR.resolve())):
+        raise HTTPException(status_code=400, detail="Invalid model path")
+    if not model_path.exists():
+        raise HTTPException(status_code=404, detail=f"Model not found: {req.model}")
+
+    if not req.items or len(req.items) < 1:
+        raise HTTPException(status_code=400, detail="items[] is empty")
+
+    job_id = uuid.uuid4().hex
+    BATCH_JOBS[job_id] = {
+        "status": "queued",
+        "created_at": int(time.time()),
+        "results": [],
+    }
+
+    # async mode
+    if req.async_mode:
+        background_tasks.add_task(_batch_worker, job_id, req)
+        return BatchResponse(job_id=job_id, status="queued")
+
+    # sync mode: correr ahora y devolver
+    _batch_worker(job_id, req)
+    job = BATCH_JOBS[job_id]
+    return BatchResponse(
+        job_id=job_id,
+        status=job.get("status", "unknown"),
+        results=[BatchFileResult(**r) for r in job.get("results", [])],
+        zip_filename=job.get("zip_filename"),
+        zip_download_url=job.get("zip_download_url"),
+    )
+
+
+@app.get("/batch/status/{job_id}", response_model=BatchResponse)
+def batch_status(job_id: str, x_api_key: Optional[str] = Header(default=None)):
+    require_api_key(x_api_key)
+    job = BATCH_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job_id not found")
+
+    return BatchResponse(
+        job_id=job_id,
+        status=job.get("status", "unknown"),
+        results=[BatchFileResult(**r) for r in job.get("results", [])],
+        zip_filename=job.get("zip_filename"),
+        zip_download_url=job.get("zip_download_url"),
+    )
 
 @app.get("/download/{filename}")
 def download(filename: str, x_api_key: Optional[str] = Header(default=None)):
@@ -328,11 +469,27 @@ def download(filename: str, x_api_key: Optional[str] = Header(default=None)):
 
     return FileResponse(path=target, media_type="audio/mpeg", filename=filename)
 
+@app.get("/downloadzip/{filename}")
+def download_zip(filename: str, x_api_key: Optional[str] = Header(default=None)):
+    require_api_key(x_api_key)
+
+    if "/" in filename or "\\" in filename or not filename.endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    target = (OUT_DIR / filename).resolve()
+    if not str(target).startswith(str(OUT_DIR.resolve())):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    return FileResponse(path=target, media_type="application/zip", filename=filename)
+
+
 # =========================
 # UI embebida (igual por ahora)
 # =========================
 
-UI_HTML = f"""
+UI_HTML = rf"""
 <!doctype html>
 <html>
 <head>
@@ -513,6 +670,7 @@ UI_HTML = f"""
       <div class="card">
         <div class="tabs">
           <div class="tab active" data-tab="convert">Convert</div>
+          <div class="tab" data-tab="batch">Batch</div>
           <div class="tab" data-tab="presets">Presets</div>
           <div class="tab" data-tab="history">History</div>
           <div class="tab" data-tab="tools">Tools</div>
@@ -529,6 +687,50 @@ UI_HTML = f"""
               <select id="voice"></select>
             </div>
           </div>
+
+        <div class="row" style="margin-top:10px">
+          <div class="col">
+            <label>MP3 Quality (VBR)</label>
+            <select id="mp3Quality">
+              <option value="0">0 (best)</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3 (default)</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+              <option value="7">7</option>
+              <option value="8">8</option>
+              <option value="9">9 (smallest)</option>
+             </select>
+           </div>
+        </div>
+        
+        <div class="row" style="margin-top:10px">
+          <div class="col">
+            <label>Volume (%)</label>
+            <select id="volumePct">
+              <option value="80">80</option>
+              <option value="90">90</option>
+              <option value="100" selected>100 (default)</option>
+              <option value="110">110</option>
+              <option value="120">120</option>
+              <option value="130">130</option>
+            </select>
+          </div>
+        </div>
+       
+       <div class="row" style="margin-top:10px">
+         <div class="col">
+           <label>Pitch (%)</label>
+           <select id="pitchPct">
+             <option value="90">90</option>
+             <option value="100" selected>100 (default)</option>
+             <option value="110">110</option>
+             <option value="120">120</option>
+           </select>
+         </div>
+       </div>
 
         <div class="row" style="margin-top:10px">
           <div class="col">
@@ -594,6 +796,49 @@ UI_HTML = f"""
               </div>
             </div>
           </div>
+        </div>
+
+        <div id="tab-batch" style="display:none">
+          <div class="row">
+            <div class="col">
+              <label>Basename prefix</label>
+              <input id="batchPrefix" type="text" placeholder="e.g. week01_en" value="batch" />
+            </div>
+            <div class="col">
+              <label>Options</label>
+              <div class="row">
+                <div class="col">
+                  <label style="display:flex; gap:8px; align-items:center">
+                    <input id="batchZip" type="checkbox" checked style="width:auto" />
+                    Make ZIP
+                  </label>
+                </div>
+                <div class="col">
+                  <label style="display:flex; gap:8px; align-items:center">
+                    <input id="batchAsync" type="checkbox" style="width:auto" />
+                    Async (job_id)
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:10px">
+            <label>Batch blocks (separate blocks by blank line or ---)</label>
+            <textarea id="batchText" placeholder="Block 1 line 1&#10;Block 1 line 2&#10;&#10;---&#10;Block 2 line 1&#10;Block 2 line 2"></textarea>
+          </div>
+
+          <div class="btnrow">
+            <button id="btnBatch" onclick="generateBatch()">Generate Batch</button>
+            <button class="secondary" onclick="clearBatch()">Clear</button>
+          </div>
+
+          <div class="status">
+            <span id="batchStatusBadge" class="badge">idle</span>
+            <span id="batchStatusText" class="small">Ready.</span>
+          </div>
+
+          <div id="batchResults" class="history" style="margin-top:12px"></div>
         </div>
 
         <div id="tab-presets" style="display:none">
@@ -698,6 +943,10 @@ const defaultPresets = [
     name: "IG Hook (short)",
     basename: "hook_001",
     lengthScale: "",
+    mp3Quality: "3",
+    volumePct: "100",
+    pitchPct: "100",
+    pauseBetweenLines: "300",
     text: "Stop scrolling. This AI trick saves me hours every week."
   }},
   {{
@@ -730,7 +979,7 @@ function tabsInit() {{
       document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
       t.classList.add("active");
       const name = t.dataset.tab;
-      ["convert","presets","history","tools"].forEach(n => {{
+      ["convert","batch","presets","history","tools"].forEach(n => {{
         document.getElementById("tab-" + n).style.display = (n === name) ? "block" : "none";
       }});
       if (name === "history") refreshHistory();
@@ -783,6 +1032,10 @@ function clearText() {{
   document.getElementById("basename").value = "";
   document.getElementById("lengthScale").value = "";
   document.getElementById("pauseBetweenLines").value = "300";
+  document.getElementById("mp3Quality").value = "3";
+  document.getElementById("volumePct").value = "100";
+  document.getElementById("pitchPct").value = "100";
+
   setStatus("idle","Cleared.");
   refreshTools();
 }}
@@ -795,6 +1048,8 @@ function currentPayload() {{
 
   const lengthScaleRaw = document.getElementById("lengthScale").value;
   const pauseRaw = document.getElementById("pauseBetweenLines").value;
+  const volumeRaw = document.getElementById("volumePct").value;
+  const pitchRaw = document.getElementById("pitchPct").value;
 
   const payload = {{
     model: model,
@@ -807,6 +1062,10 @@ function currentPayload() {{
   // Always send pause_between_lines_ms as an int (0/200/300/500/800)
   // Backward compatible: server ignores it if not implemented; your server now supports it.
   payload.pause_between_lines_ms = parseInt(pauseRaw || "0", 10);
+  const mp3QualityRaw = document.getElementById("mp3Quality").value;
+  payload.mp3_quality = parseInt(mp3QualityRaw || "3", 10);
+  payload.volume_pct = parseInt(volumeRaw || "100", 10);
+  payload.pitch_pct = parseInt(pitchRaw || "100", 10);
 
   return payload;
 }}
@@ -876,16 +1135,218 @@ async function convert() {{
 
   pushHistory({{
     ts: Date.now(),
-  filename: data.filename,
-  model: data.model,
-  basename: data.basename,
-  textPreview: (payload.text || "").slice(0, 180),
-  length_scale: payload.length_scale || null,
-  pause_between_lines_ms: payload.pause_between_lines_ms || 0
+    filename: data.filename,
+    model: data.model,
+    basename: data.basename,
+    mp3_quality: payload.mp3_quality,
+    volume_pct: payload.volume_pct,
+    pitch_pct: payload.pitch_pct,
+    textPreview: (payload.text || "").slice(0, 180),
+    length_scale: payload.length_scale || null,
+    pause_between_lines_ms: payload.pause_between_lines_ms || 0
   }});
 
   document.getElementById("btnConvert").disabled = false;
   refreshTools();
+}}
+
+function setBatchStatus(kind, msg) {{
+  const badge = document.getElementById("batchStatusBadge");
+  const text = document.getElementById("batchStatusText");
+  badge.className = "badge";
+  if (kind === "good") badge.classList.add("good");
+  if (kind === "bad") badge.classList.add("bad");
+  badge.textContent = kind;
+  text.textContent = msg;
+}}
+
+function clearBatch() {{
+  document.getElementById("batchPrefix").value = "batch";
+  document.getElementById("batchText").value = "";
+  document.getElementById("batchZip").checked = true;
+  document.getElementById("batchAsync").checked = false;
+  document.getElementById("batchResults").innerHTML = "";
+  setBatchStatus("idle","Cleared.");
+}}
+
+function parseBatchBlocks(raw) {{
+  const s = (raw || "").replace(/\r\n/g, "\n");
+  const parts = s.split(/\n\s*\n|^\s*---\s*$/gm);
+  return parts.map(x => x.trim()).filter(x => x.length > 0);
+  }}
+
+function renderBatchResults(results, zipUrl) {{
+  const box = document.getElementById("batchResults");
+  box.innerHTML = "";
+
+  if (zipUrl) {{
+    const div = document.createElement("div");
+    div.className = "hitem";
+    div.innerHTML = `
+      <div class="meta">
+        <div class="left"><code>ZIP</code><code>${{zipUrl}}</code></div>
+        <div class="left">
+          <button class="secondary" onclick="downloadZip('${{zipUrl}}')">Download ZIP</button>
+        </div>
+      </div>
+      <div class="small">ZIP requires API key header; UI will fetch as blob.</div>
+    `;
+    box.appendChild(div);
+  }}
+
+  results.forEach(r => {{
+    const div = document.createElement("div");
+    div.className = "hitem";
+    div.innerHTML = `
+      <div class="meta">
+        <div class="left">
+          <code>${{r.filename}}</code>
+        </div>
+        <div class="left">
+          <button class="secondary" onclick="batchPreview('${{r.filename}}')">Play</button>
+          <button class="secondary" onclick="batchDownload('${{r.filename}}')">Download</button>
+        </div>
+      </div>
+      <audio id="aud_${{r.filename.replace(/[^a-zA-Z0-9]/g,'_')}}" controls style="width:100%"></audio>
+    `;
+    box.appendChild(div);
+  }});
+}}
+
+async function fetchBlobAuthed(path) {{
+  const key = getApiKey();
+  const r = await fetch(path, {{
+    headers: {{ "X-API-Key": key }}
+  }});
+  if (!r.ok) throw new Error("Fetch failed: " + path);
+  return await r.blob();
+}}
+
+async function batchPreview(filename) {{
+  try {{
+    const blob = await fetchBlobAuthed("/download/" + filename);
+    const url = URL.createObjectURL(blob);
+    const id = "aud_" + filename.replace(/[^a-zA-Z0-9]/g,'_');
+    const a = document.getElementById(id);
+    a.src = url;
+    a.play();
+  }} catch (e) {{
+    setBatchStatus("bad", "Preview failed: " + e);
+  }}
+}}
+
+async function batchDownload(filename) {{
+  try {{
+    const blob = await fetchBlobAuthed("/download/" + filename);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setBatchStatus("good", "Downloaded: " + filename);
+  }} catch (e) {{
+    setBatchStatus("bad", "Download failed: " + e);
+  }}
+}}
+
+async function downloadZip(zipUrl) {{
+  try {{
+    const path = zipUrl.replace(BASE, "");
+    const blob = await fetchBlobAuthed(path);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = zipUrl.split("/").pop();
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setBatchStatus("good", "ZIP downloaded.");
+  }} catch (e) {{
+    setBatchStatus("bad", "ZIP download failed: " + e);
+  }}
+}}
+
+async function pollJob(jobId) {{
+  const key = getApiKey();
+  while (true) {{
+    const r = await fetch("/batch/status/" + jobId, {{
+      headers: {{ "X-API-Key": key }}
+    }});
+    if (!r.ok) throw new Error("status failed");
+    const data = await r.json();
+
+    if (data.status === "running" || data.status === "queued") {{
+      setBatchStatus("idle", "Job " + data.status + "...");
+      await new Promise(res => setTimeout(res, 1200));
+      continue;
+    }}
+
+    if (data.status === "done") {{
+      setBatchStatus("good", "Batch done: " + (data.results?.length || 0) + " files");
+      renderBatchResults(data.results || [], data.zip_download_url || null);
+      return;
+    }}
+
+    setBatchStatus("bad", "Batch error");
+    return;
+  }}
+}}
+
+async function generateBatch() {{
+  const key = getApiKey();
+  if (!key) {{ setBatchStatus("bad","Missing API key."); return; }}
+  persistApiKey();
+
+  const model = document.getElementById("voice").value || "";
+  if (!model) {{ setBatchStatus("bad","Pick a voice model (Load voices first)."); return; }}
+
+  const blocks = parseBatchBlocks(document.getElementById("batchText").value || "");
+  if (blocks.length === 0) {{ setBatchStatus("bad","No blocks found."); return; }}
+
+  const payload = {{
+    model: model,
+    basename_prefix: (document.getElementById("batchPrefix").value || "batch"),
+    items: blocks.map(t => ({{ text: t }})),
+    params: {{
+      pause_between_lines_ms: parseInt(document.getElementById("pauseBetweenLines").value || "300", 10),
+      length_scale: (document.getElementById("lengthScale").value ? parseFloat(document.getElementById("lengthScale").value) : null),
+      mp3_quality: parseInt(document.getElementById("mp3Quality").value || "3", 10),
+      volume_pct: parseInt(document.getElementById("volumePct").value || "100", 10),
+      pitch_pct: parseInt(document.getElementById("pitchPct").value || "100", 10)
+    }},
+    make_zip: document.getElementById("batchZip").checked,
+    async_mode: document.getElementById("batchAsync").checked
+  }};
+
+  document.getElementById("btnBatch").disabled = true;
+  setBatchStatus("idle", "Generating batch (" + blocks.length + " items)...");
+
+  try {{
+    const r = await fetch("/batch", {{
+      method: "POST",
+      headers: {{
+        "Content-Type": "application/json",
+        "X-API-Key": key
+      }},
+      body: JSON.stringify(payload)
+    }});
+    if (!r.ok) throw new Error(await r.text());
+    const data = await r.json();
+
+    if (data.job_id && (data.status === "queued" || data.status === "running")) {{
+      setBatchStatus("idle", "Job queued: " + data.job_id);
+      await pollJob(data.job_id);
+    }} else {{
+      setBatchStatus("good", "Batch done: " + (data.results?.length || 0) + " files");
+      renderBatchResults(data.results || [], data.zip_download_url || null);
+    }}
+  }} catch (e) {{
+    setBatchStatus("bad", "Batch failed: " + e);
+  }} finally {{
+    document.getElementById("btnBatch").disabled = false;
+  }}
 }}
 
 function downloadLast() {{
@@ -950,30 +1411,41 @@ function refreshPresetSelect() {{
 
 function applyPreset() {{
   const presets = getPresets();
-  const idx = parseInt(document.getElementById("presetSelect").value || "0", 10);
+  const idx = parseInt(document.getElementById("presetSelect")?.value || "0", 10);
   const p = presets[idx];
   if (!p) return;
 
   document.querySelector('.tab[data-tab="convert"]').click();
+
   document.getElementById("basename").value = p.basename || "";
   document.getElementById("text").value = p.text || "";
   document.getElementById("lengthScale").value = p.lengthScale || "";
-  document.getElementById("pauseBetweenLines").value =
-  (it.pause_between_lines_ms != null) ? String(it.pause_between_lines_ms) : "300";
+
+  document.getElementById("pauseBetweenLines").value = p.pauseBetweenLines || "300";
+  document.getElementById("mp3Quality").value = p.mp3Quality || "3";
+  document.getElementById("volumePct").value = p.volumePct || "100";
+  document.getElementById("pitchPct").value = p.pitchPct || "100";
 
   setStatus("good","Preset applied: " + p.name);
   refreshTools();
 }}
 
 function savePreset() {{
-  const name = (document.getElementById("presetName").value || "").trim();
-  if (!name) {{ setStatus("bad","Preset name is empty."); return; }}
+  const name = (document.getElementById("presetName")?.value || "").trim();
+  if (!name) {{
+    setStatus("bad","Preset name is empty.");
+    return;
+  }}
 
   const p = {{
     name: name,
-    basename: document.getElementById("basename").value || "",
-    lengthScale: document.getElementById("lengthScale").value || "",
-    text: document.getElementById("text").value || ""
+    basename: document.getElementById("basename")?.value || "",
+    lengthScale: document.getElementById("lengthScale")?.value || "",
+    mp3Quality: document.getElementById("mp3Quality")?.value || "3",
+    volumePct: document.getElementById("volumePct")?.value || "100",
+    pitchPct: document.getElementById("pitchPct")?.value || "100",
+    pauseBetweenLines: document.getElementById("pauseBetweenLines")?.value || "300",
+    text: document.getElementById("text")?.value || ""
   }};
 
   const presets = getPresets();
@@ -1073,9 +1545,23 @@ function historyLoad(idx) {{
   if (voiceSel && [...voiceSel.options].some(o => o.value === it.model)) {{
     voiceSel.value = it.model;
   }}
-  document.getElementById("basename").value = it.basename || "";
+    document.getElementById("basename").value = it.basename || "";
   document.getElementById("text").value = it.textPreview || "";
-  document.getElementById("lengthScale").value = it.length_scale ? String(it.length_scale) : "";
+  document.getElementById("lengthScale").value =
+    it.length_scale ? String(it.length_scale) : "";
+
+  document.getElementById("pauseBetweenLines").value =
+    (it.pause_between_lines_ms != null) ? String(it.pause_between_lines_ms) : "300";
+
+  document.getElementById("mp3Quality").value =
+    (it.mp3_quality != null) ? String(it.mp3_quality) : "3";
+
+  document.getElementById("volumePct").value =
+    (it.volume_pct != null) ? String(it.volume_pct) : "100";
+
+  document.getElementById("pitchPct").value =
+    (it.pitch_pct != null) ? String(it.pitch_pct) : "100";
+
 
   setStatus("good","Loaded from history.");
   refreshTools();
