@@ -5,6 +5,7 @@ import subprocess  # For executing external commands (piper and ffmpeg)
 import time
 import zipfile
 import uuid  # For generating unique IDs for files
+import json  # For loading config files
 
 from pathlib import Path  # For file path handling
 from typing import Optional, List, Dict, Any  # For optional types in Python
@@ -47,6 +48,42 @@ SAFE_NAME = re.compile(r"[^a-zA-Z0-9._-]+")
 app = FastAPI(title="TTS Lite (Piper)")
 
 BATCH_JOBS: Dict[str, Dict[str, Any]] = {}
+
+# =========================
+# Phase 2 Config Loading
+# =========================
+
+# Load Phase 2 configs (tagged multi-voice)
+CONFIGS_DIR = Path(__file__).parent.parent / "configs"
+VOICES_CONFIG: Optional[Dict] = None
+MIXING_CONFIG: Optional[Dict] = None
+
+def load_phase2_configs():
+    """Load voices.json and mixing.json configs. Called at startup."""
+    global VOICES_CONFIG, MIXING_CONFIG
+    voices_path = CONFIGS_DIR / "voices.json"
+    mixing_path = CONFIGS_DIR / "mixing.json"
+    
+    if voices_path.exists():
+        try:
+            VOICES_CONFIG = json.loads(voices_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"Warning: Failed to load voices.json: {e}")
+            VOICES_CONFIG = None
+    else:
+        VOICES_CONFIG = None
+    
+    if mixing_path.exists():
+        try:
+            MIXING_CONFIG = json.loads(mixing_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"Warning: Failed to load mixing.json: {e}")
+            MIXING_CONFIG = None
+    else:
+        MIXING_CONFIG = None
+
+# Load configs at module import
+load_phase2_configs()
 
 # ====================================
 # Auth helper (X-API-Key) (unchanged)
@@ -149,6 +186,70 @@ def _concat_wavs(wav_paths: list[Path], wav_out: Path):
     finally:
         list_file.unlink(missing_ok=True)
 
+def _get_audio_info(wav_path: Path) -> tuple[int, int]:
+    """
+    Get sample rate and channels from WAV file using ffprobe.
+    
+    Returns:
+        Tuple of (sample_rate, channels)
+    """
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,channels",
+            "-of", "json",
+            str(wav_path)
+        ]
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        data = json.loads(result.stdout)
+        stream = data.get("streams", [{}])[0]
+        sr = int(stream.get("sample_rate", 0))
+        ch = int(stream.get("channels", 0))
+        if sr == 0 or ch == 0:
+            raise ValueError("Invalid audio stream info")
+        return (sr, ch)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError, KeyError, IndexError) as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"ffprobe failed to read audio info: {str(e)}"
+        )
+
+def _get_audio_duration_ms(wav_path: Path) -> int:
+    """
+    Get audio duration in milliseconds using ffprobe.
+    
+    Returns:
+        Duration in milliseconds
+    """
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=duration",
+            "-of", "json",
+            str(wav_path)
+        ]
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        data = json.loads(result.stdout)
+        duration_sec = float(data["streams"][0].get("duration", 0))
+        return int(duration_sec * 1000)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError, KeyError, IndexError) as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"ffprobe failed to get duration: {str(e)}"
+        )
+
 # =========================
 # Modelos API (Request)
 # =========================
@@ -167,6 +268,15 @@ class TTSRequest(BaseModel):
         le=5000,
         description="Exact pause inserted between lines (ms). If provided and text is multiline, TTS runs per line and concatenates WAV + silence, then encodes once.",
     )
+    # Phase 2: Tagged multi-voice fields
+    tagged_mode: Optional[bool] = Field(False, description="Enable tagged multi-voice mode")
+    make_srt: Optional[bool] = Field(False, description="Generate SRT subtitle file")
+    srt_mode: Optional[str] = Field("auto", description="SRT generation mode: auto, lines, segments")
+    tagged_voice_map: Optional[Dict[str, str]] = Field(None, description="Voice model mapping per language: {'en': 'model.onnx', 'es': 'model.onnx'}")
+    normalize_audio: Optional[bool] = Field(True, description="Normalize audio segments before concatenation")
+    pause_ms_switch_lang: Optional[int] = Field(180, ge=160, le=220, description="Pause on language switch (ms)")
+    pause_ms_sentence_end: Optional[int] = Field(350, ge=300, le=400, description="Pause at sentence end (ms)")
+    debug_keep_wavs: Optional[bool] = Field(False, description="Keep temporary WAV files for debugging")
 
 class BatchItem(BaseModel):
     text: str = Field(..., min_length=1, max_length=8000)
@@ -177,6 +287,14 @@ class BatchParams(BaseModel):
     mp3_quality: Optional[int] = Field(None, ge=0, le=9)
     volume_pct: Optional[int] = Field(None, ge=10, le=300)
     pitch_pct: Optional[int] = Field(None, ge=50, le=150)
+    # Phase 2: Tagged multi-voice fields
+    tagged_mode: Optional[bool] = Field(False, description="Enable tagged multi-voice mode")
+    srt_mode: Optional[str] = Field("auto", description="SRT generation mode: auto, lines, segments")
+    tagged_voice_map: Optional[Dict[str, str]] = Field(None, description="Voice model mapping per language: {'en': 'model.onnx', 'es': 'model.onnx'}")
+    normalize_audio: Optional[bool] = Field(True, description="Normalize audio segments before concatenation")
+    pause_ms_switch_lang: Optional[int] = Field(180, ge=160, le=220, description="Pause on language switch (ms)")
+    pause_ms_sentence_end: Optional[int] = Field(350, ge=300, le=400, description="Pause at sentence end (ms)")
+    debug_keep_wavs: Optional[bool] = Field(False, description="Keep temporary WAV files for debugging")
 
 class BatchRequest(BaseModel):
     model: str
@@ -191,6 +309,10 @@ class BatchFileResult(BaseModel):
     basename: str
     filename: str
     download_url: str
+    srt_filename: Optional[str] = None
+    srt_download_url: Optional[str] = None
+    estimated_duration_ms: Optional[int] = None
+    estimated_duration_sec: Optional[float] = None
 
 class BatchResponse(BaseModel):
     job_id: Optional[str] = None
@@ -203,7 +325,7 @@ class BatchResponse(BaseModel):
 # API Endpoints
 # =========================
 
-def _run_one_tts_like_request(model: str, text: str, basename: str, params: Optional[BatchParams]) -> Dict[str, str]:
+def _run_one_tts_like_request(model: str, text: str, basename: str, params: Optional[BatchParams], make_srt: bool = False) -> Dict[str, str]:
     req = TTSRequest(
         model=model,
         text=text,
@@ -213,6 +335,14 @@ def _run_one_tts_like_request(model: str, text: str, basename: str, params: Opti
         mp3_quality=(params.mp3_quality if params else None),
         volume_pct=(params.volume_pct if params else None),
         pitch_pct=(params.pitch_pct if params else None),
+        tagged_mode=(params.tagged_mode if params else False),
+        make_srt=make_srt,
+        srt_mode=(params.srt_mode if params else "auto"),
+        tagged_voice_map=(params.tagged_voice_map if params else None),
+        normalize_audio=(params.normalize_audio if params else True),
+        pause_ms_switch_lang=(params.pause_ms_switch_lang if params else 180),
+        pause_ms_sentence_end=(params.pause_ms_sentence_end if params else 350),
+        debug_keep_wavs=(params.debug_keep_wavs if params else False),
     )
 
     # DO NOT call the /tts endpoint from here.
@@ -243,6 +373,32 @@ def tts(req: TTSRequest, x_api_key: Optional[str] = Header(default=None)):
     return tts_core(req)
 
 def tts_core(req: TTSRequest) -> Dict[str, str]:
+    # Phase 2: Validate srt_mode
+    if req.srt_mode:
+        allowed_modes = {"auto", "lines", "segments"}
+        if req.srt_mode not in allowed_modes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid srt_mode. Allowed: auto, lines, segments."
+            )
+        # Enforce mode compatibility
+        if not req.tagged_mode and req.srt_mode == "segments":
+            raise HTTPException(
+                status_code=400,
+                detail="srt_mode='segments' is only valid when tagged_mode=true. Use 'lines' or 'auto'."
+            )
+        if req.tagged_mode and req.srt_mode == "lines":
+            # Tagged mode does not support lines mode (only segments)
+            raise HTTPException(
+                status_code=400,
+                detail="srt_mode='lines' is not supported in tagged mode. Use 'segments' or 'auto'."
+            )
+    
+    # Phase 2: Check if tagged mode is enabled
+    if req.tagged_mode:
+        return _tts_core_tagged(req)
+    
+    # Normal mode: existing behavior (unchanged)
     # Validation: model must end with .onnx
     if not req.model.endswith(".onnx"):
         raise HTTPException(status_code=400, detail="model must end with .onnx")
@@ -348,18 +504,212 @@ def tts_core(req: TTSRequest) -> Dict[str, str]:
 
         _run(ffmpeg_cmd, err_label="ffmpeg(mp3)")
 
+        # Calculate estimated duration (before cleanup)
+        estimated_duration_ms = 0
+        if pause_ms > 0 and multiline:
+            # Line-based: sum segment durations + pauses
+            for i, line in enumerate(lines):
+                line_stripped = line.strip()
+                is_last = (i == len(lines) - 1)
+                
+                if line_stripped:
+                    seg_wav = TMP_DIR / f"{base}_seg_{i:03d}.wav"
+                    if seg_wav.exists():
+                        estimated_duration_ms += _get_audio_duration_ms(seg_wav)
+                
+                # Add pause after this line (if not last)
+                if not is_last and pause_ms > 0:
+                    estimated_duration_ms += pause_ms
+        else:
+            # Single-line or no pause: use final WAV duration
+            estimated_duration_ms = _get_audio_duration_ms(wav_path)
+
+        # Generate SRT if requested (normal mode)
+        srt_filename = None
+        srt_download_url = None
+        if req.make_srt:
+            srt_mode = req.srt_mode or "auto"
+            # Determine if we should use line-based SRT
+            # "lines" mode: always use line-based if multiline or pause_ms > 0
+            # "auto" mode: use line-based if multiline or pause_ms > 0
+            # "segments" mode: not applicable in normal mode, fallback to simple
+            use_line_based = False
+            if srt_mode == "lines":
+                use_line_based = (multiline or pause_ms > 0)
+            elif srt_mode == "auto":
+                use_line_based = (multiline or pause_ms > 0)
+            # else srt_mode == "segments": not applicable, will use simple mode
+            
+            # Line-based SRT: requires multiline text and pause_ms > 0
+            if use_line_based and multiline and pause_ms > 0:
+                # Line-based SRT: use the same segments we generated for audio
+                import sys
+                from pathlib import Path
+                tagged_path = Path(__file__).parent / "tagged"
+                if str(tagged_path.parent) not in sys.path:
+                    sys.path.insert(0, str(tagged_path.parent))
+                from tagged.srt import Cue, format_srt_time, serialize_srt
+                
+                cues: List[Cue] = []
+                current_time_ms = 0
+                
+                for i, line in enumerate(lines):
+                    line_stripped = line.strip()
+                    is_last = (i == len(lines) - 1)
+                    
+                    if line_stripped:
+                        # Get duration of this segment's normalized WAV
+                        seg_wav = TMP_DIR / f"{base}_seg_{i:03d}.wav"
+                        if seg_wav.exists():
+                            duration_ms = _get_audio_duration_ms(seg_wav)
+                            start_ms = current_time_ms
+                            end_ms = start_ms + duration_ms
+                            
+                            cues.append(Cue(
+                                index=len(cues) + 1,
+                                start_time_ms=start_ms,
+                                end_time_ms=end_ms,
+                                text=line_stripped
+                            ))
+                            
+                            current_time_ms = end_ms
+                            
+                            # Add pause after this segment (if not last)
+                            if not is_last and pause_ms > 0:
+                                current_time_ms += pause_ms
+                    else:
+                        # Empty line: still add pause if not last
+                        if not is_last and pause_ms > 0:
+                            current_time_ms += pause_ms
+                
+                if cues:
+                    srt_content = serialize_srt(cues)
+                    srt_path = OUT_DIR / f"{base}.srt"
+                    srt_path.write_text(srt_content, encoding="utf-8")
+                    srt_filename = srt_path.name
+                    srt_download_url = f"{PUBLIC_BASE_URL}/downloadsrt/{srt_filename}"
+            else:
+                # Single-line or simple mode: one cue for entire audio
+                import sys
+                from pathlib import Path
+                tagged_path = Path(__file__).parent / "tagged"
+                if str(tagged_path.parent) not in sys.path:
+                    sys.path.insert(0, str(tagged_path.parent))
+                from tagged.srt import Cue, format_srt_time, serialize_srt
+                
+                duration_ms = _get_audio_duration_ms(wav_path)
+                cues = [Cue(
+                    index=1,
+                    start_time_ms=0,
+                    end_time_ms=duration_ms,
+                    text=req.text.strip()
+                )]
+                
+                srt_content = serialize_srt(cues)
+                srt_path = OUT_DIR / f"{base}.srt"
+                srt_path.write_text(srt_content, encoding="utf-8")
+                srt_filename = srt_path.name
+                srt_download_url = f"{PUBLIC_BASE_URL}/downloadsrt/{srt_filename}"
+
     finally:
         # Clean up temporary files (intermediate WAVs)
         for p in tmp_created:
             p.unlink(missing_ok=True)
 
     filename = mp3_path.name
-    return {
+    result = {
         "basename": base,
         "filename": filename,
         "download_url": f"{PUBLIC_BASE_URL}/download/{filename}",
         "model": req.model,
+        "estimated_duration_ms": estimated_duration_ms,
+        "estimated_duration_sec": round(estimated_duration_ms / 1000.0, 1),
     }
+    if srt_filename:
+        result["srt_filename"] = srt_filename
+        result["srt_download_url"] = srt_download_url
+    return result
+
+def _tts_core_tagged(req: TTSRequest) -> Dict[str, str]:
+    """
+    Tagged multi-voice mode handler.
+    """
+    # Check configs are loaded
+    if VOICES_CONFIG is None or MIXING_CONFIG is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Phase2 configs missing: expected /app/configs/voices.json and /app/configs/mixing.json. Fix Docker build context (compose build.context=.) or mount ./configs -> /app/configs."
+        )
+    
+    # Generate base filename
+    base = req.basename or f"tts_{uuid.uuid4().hex[:10]}"
+    base = SAFE_NAME.sub("_", base).strip("_")
+    
+    # Import tagged composer
+    import sys
+    from pathlib import Path
+    tagged_path = Path(__file__).parent / "tagged"
+    if str(tagged_path) not in sys.path:
+        sys.path.insert(0, str(tagged_path.parent))
+    from tagged.composer import render_tagged_to_mp3_and_srt
+    
+    # Render tagged text
+    vol_pct = int(req.volume_pct if req.volume_pct is not None else 100)
+    pitch_pct = int(req.pitch_pct if req.pitch_pct is not None else 100)
+    
+    result = render_tagged_to_mp3_and_srt(
+        text=req.text,
+        voices_config=VOICES_CONFIG,
+        mixing_config=MIXING_CONFIG,
+        voices_dir=PIPER_VOICES_DIR,
+        tmp_dir=TMP_DIR,
+        out_dir=OUT_DIR,
+        basename=base,
+        length_scale=req.length_scale,
+        volume_pct=vol_pct,
+        pitch_pct=pitch_pct,
+        pause_ms_switch_lang=int(req.pause_ms_switch_lang or 180),
+        pause_ms_sentence_end=int(req.pause_ms_sentence_end or 350),
+        normalize_audio=bool(req.normalize_audio if req.normalize_audio is not None else True),
+        debug_keep_wavs=bool(req.debug_keep_wavs or False),
+        piper_to_wav_func=_piper_to_wav,
+        normalize_wav_func=_normalize_wav,
+        make_silence_wav_func=_make_silence_wav,
+        concat_wavs_func=_concat_wavs,
+        run_func=_run,
+        tagged_voice_map=req.tagged_voice_map,
+        make_srt=bool(req.make_srt or False),
+    )
+    
+    mp3_path = result["mp3_path"]
+    srt_path = result["srt_path"]
+    
+    # Cleanup temp files unless debug mode
+    if not req.debug_keep_wavs:
+        for p in result.get("tmp_created", []):
+            try:
+                p.unlink(missing_ok=True)
+            except:
+                pass
+    
+    # Build response
+    estimated_duration_ms = result.get("estimated_duration_ms", 0)
+    response = {
+        "basename": base,
+        "filename": mp3_path.name,
+        "download_url": f"{PUBLIC_BASE_URL}/download/{mp3_path.name}",
+        "model": "tagged_multi_voice",
+        "estimated_duration_ms": estimated_duration_ms,
+        "estimated_duration_sec": round(estimated_duration_ms / 1000.0, 1),
+    }
+    
+    # Add SRT info if generated
+    if req.make_srt and "srt_path" in result:
+        srt_path = result["srt_path"]
+        response["srt_filename"] = srt_path.name
+        response["srt_download_url"] = f"{PUBLIC_BASE_URL}/downloadsrt/{srt_path.name}"
+    
+    return response
 
 def _batch_worker(job_id: str, req: BatchRequest):
     try:
@@ -370,12 +720,23 @@ def _batch_worker(job_id: str, req: BatchRequest):
 
         for i, item in enumerate(req.items, start=1):
             base = f"{prefix}_{i:03d}"
-            out = _run_one_tts_like_request(req.model, item.text, base, req.params)
-            results.append({
+            out = _run_one_tts_like_request(req.model, item.text, base, req.params, make_srt=req.make_srt)
+            result_item = {
                 "basename": out["basename"],
                 "filename": out["filename"],
                 "download_url": out["download_url"],
-            })
+            }
+            # Phase 2: Include SRT filename and URL if present (independent of tagged mode)
+            if "srt_filename" in out:
+                result_item["srt_filename"] = out["srt_filename"]
+            if "srt_download_url" in out:
+                result_item["srt_download_url"] = out["srt_download_url"]
+            # Include estimated duration if present
+            if "estimated_duration_ms" in out:
+                result_item["estimated_duration_ms"] = out["estimated_duration_ms"]
+            if "estimated_duration_sec" in out:
+                result_item["estimated_duration_sec"] = out["estimated_duration_sec"]
+            results.append(result_item)
 
         zip_filename = None
         zip_url = None
@@ -385,7 +746,13 @@ def _batch_worker(job_id: str, req: BatchRequest):
             zip_path = OUT_DIR / zip_filename
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
                 for r in results:
+                    # Add MP3
                     z.write(OUT_DIR / r["filename"], arcname=r["filename"])
+                    # Add SRT if present (tagged mode with make_srt)
+                    if "srt_filename" in r:
+                        srt_path = OUT_DIR / r["srt_filename"]
+                        if srt_path.exists():
+                            z.write(srt_path, arcname=r["srt_filename"])
             zip_url = f"{PUBLIC_BASE_URL}/downloadzip/{zip_filename}"
 
         BATCH_JOBS[job_id]["status"] = "done"
@@ -484,6 +851,22 @@ def download_zip(filename: str, x_api_key: Optional[str] = Header(default=None))
 
     return FileResponse(path=target, media_type="application/zip", filename=filename)
 
+@app.get("/downloadsrt/{filename}")
+def download_srt(filename: str, x_api_key: Optional[str] = Header(default=None)):
+    require_api_key(x_api_key)
+
+    # Basic validation: do not allow slashes in the name and must end with .srt
+    if "/" in filename or "\\" in filename or not filename.endswith(".srt"):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    target = (OUT_DIR / filename).resolve()
+    if not str(target).startswith(str(OUT_DIR.resolve())):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    return FileResponse(path=target, media_type="application/x-subrip", filename=filename)
+
 
 # =========================
 # Embedded UI (unchanged for now)
@@ -508,7 +891,7 @@ UI_HTML = rf"""
       --accent: #7aa2ff;       /* Accent color (active tabs, primary buttons, highlights) */
       --border: #22324a;       /* Border color (cards, inputs, dividers) */
       --good: #40c057;         /* Success/positive color (good status badges) */
-      --bad: #ff6b6b;          /* Error/negative color (bad status badges, danger buttons) */
+      --bad: #ff3a3a;          /* Error/negative color (bad status badges, danger buttons) */
     }}
     /* Main body styling with gradient background */
     body {{
@@ -793,6 +1176,98 @@ UI_HTML = rf"""
             </select>
          </div>
        </div>
+
+        <!-- Export SRT controls (always visible, independent of tagged mode) -->
+        <div style="margin-top:10px; padding:12px; border:1px solid var(--border); border-radius:12px; background:rgba(64,192,87,0.05);">
+          <label style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+            <input id="makeSrt" type="checkbox" style="width:auto" onchange="toggleSrtMode()" />
+            <span><b>Export SRT</b></span>
+          </label>
+          
+          <div id="srtModeControls" style="display:none; margin-top:10px;">
+            <div class="row">
+              <div class="col">
+                <label>SRT mode</label>
+                <select id="srtMode">
+                  <option value="auto" selected>auto (default)</option>
+                  <option value="lines">lines</option>
+                  <option value="segments" id="srtModeSegments">segments</option>
+                </select>
+                <div class="small" id="srtModeHelper" style="margin-top:4px; color:var(--muted);"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Phase 2: Tagged multi-voice controls -->
+        <div style="margin-top:10px; padding:12px; border:1px solid var(--border); border-radius:12px; background:rgba(122,162,255,0.05);">
+          <label style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+            <input id="taggedMode" type="checkbox" style="width:auto" onchange="toggleTaggedMode()" />
+            <span><b>Tagged multi-voice</b></span>
+          </label>
+          
+          <div id="taggedControls" style="display:none; margin-top:10px;">
+            <div class="row">
+              <div class="col">
+                <label>EN voice model</label>
+                <select id="taggedEnVoice"></select>
+              </div>
+              <div class="col">
+                <label>ES voice model</label>
+                <select id="taggedEsVoice"></select>
+              </div>
+            </div>
+            
+            <div class="row" style="margin-top:10px">
+              <div class="col">
+                <label>Current language</label>
+                <select id="currentLang">
+                  <option value="en">EN</option>
+                  <option value="es">ES</option>
+                </select>
+              </div>
+              <div class="col">
+                <label>&nbsp;</label>
+                <button class="secondary" onclick="insertTagBlock()" style="width:100%">Insert block</button>
+              </div>
+            </div>
+            
+            <div class="row" style="margin-top:10px">
+              <div class="col">
+                <label style="display:flex; gap:8px; align-items:center">
+                  <input id="normalizeAudio" type="checkbox" checked style="width:auto" />
+                  Normalize audio
+                </label>
+              </div>
+              <div class="col">
+                <label style="display:flex; gap:8px; align-items:center">
+                  <input id="debugKeepWavs" type="checkbox" style="width:auto" />
+                  Debug: keep WAVs
+                </label>
+              </div>
+            </div>
+            
+            <div class="row" style="margin-top:10px">
+              <div class="col">
+                <label>Pause on language switch (ms)</label>
+                <select id="pauseSwitchLang">
+                  <option value="160">160</option>
+                  <option value="180" selected>180 (default)</option>
+                  <option value="200">200</option>
+                  <option value="220">220</option>
+                </select>
+              </div>
+              <div class="col">
+                <label>Sentence-end pause (ms)</label>
+                <select id="pauseSentenceEnd">
+                  <option value="300">300</option>
+                  <option value="350" selected>350 (default)</option>
+                  <option value="400">400</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
    
           <div style="margin-top:10px">
             <label>Text</label>
@@ -819,10 +1294,11 @@ UI_HTML = rf"""
               <div class="col">
                 <label>Download</label>
                 <div class="btnrow" style="margin-top:0">
-                  <button class="secondary" onclick="downloadLast()">Download MP3</button>
+                  <button class="secondary" onclick="downloadLast()" id="btnDownloadLast">Download MP3</button>
+                  <button class="secondary" onclick="downloadLastSrt()" id="btnDownloadSrt" style="display:none">Download SRT</button>
                   <button class="secondary" onclick="copyLastLink()">Copy download URL</button>
                 </div>
-                <div class="footnote">
+                <div class="footnote" id="downloadNote">
                   Download is fetched with the API key header (URL alone won’t work without auth).
                 </div>
               </div>
@@ -832,6 +1308,11 @@ UI_HTML = rf"""
 
         <!-- Batch tab: Process multiple texts at once -->
         <div id="tab-batch" style="display:none">
+          <!-- Voice model indicator (from Convert tab) -->
+          <div style="margin-bottom:10px; padding:8px; border:1px solid var(--border); border-radius:8px; background:rgba(255,255,255,0.02);">
+            <span class="small">Voice model (from Convert): <span id="batchVoiceIndicator" style="font-weight:600; color:var(--text);">Not selected</span></span>
+          </div>
+          
           <!-- Batch prefix and options row -->
           <div class="row">
             <div class="col">
@@ -852,6 +1333,98 @@ UI_HTML = rf"""
                     <input id="batchAsync" type="checkbox" style="width:auto" />
                     Async (job_id)
                   </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Export SRT controls for batch (always visible) -->
+          <div style="margin-top:10px; padding:12px; border:1px solid var(--border); border-radius:12px; background:rgba(64,192,87,0.05);">
+            <label style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+              <input id="batchMakeSrt" type="checkbox" style="width:auto" onchange="toggleBatchSrtMode()" />
+              <span><b>Export SRT</b></span>
+            </label>
+            
+            <div id="batchSrtModeControls" style="display:none; margin-top:10px;">
+              <div class="row">
+                <div class="col">
+                  <label>SRT mode</label>
+                  <select id="batchSrtMode">
+                    <option value="auto" selected>auto (default)</option>
+                    <option value="lines">lines</option>
+                    <option value="segments" id="batchSrtModeSegments">segments</option>
+                  </select>
+                  <div class="small" id="batchSrtModeHelper" style="margin-top:4px; color:var(--muted);"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Phase 2: Tagged multi-voice controls for batch -->
+          <div style="margin-top:10px; padding:12px; border:1px solid var(--border); border-radius:12px; background:rgba(122,162,255,0.05);">
+            <label style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+              <input id="batchTaggedMode" type="checkbox" style="width:auto" onchange="toggleBatchTaggedMode()" />
+              <span><b>Tagged multi-voice</b></span>
+            </label>
+            
+            <div id="batchTaggedControls" style="display:none; margin-top:10px;">
+              <div class="row">
+                <div class="col">
+                  <label>EN voice model</label>
+                  <select id="batchTaggedEnVoice"></select>
+                </div>
+                <div class="col">
+                  <label>ES voice model</label>
+                  <select id="batchTaggedEsVoice"></select>
+                </div>
+              </div>
+              
+              <div class="row" style="margin-top:10px">
+                <div class="col">
+                  <label>Current language</label>
+                  <select id="batchCurrentLang">
+                    <option value="en">EN</option>
+                    <option value="es">ES</option>
+                  </select>
+                </div>
+                <div class="col">
+                  <label>&nbsp;</label>
+                  <button class="secondary" onclick="insertBatchTagBlock()" style="width:100%">Insert block</button>
+                </div>
+              </div>
+              
+              <div class="row" style="margin-top:10px">
+                <div class="col">
+                  <label style="display:flex; gap:8px; align-items:center">
+                    <input id="batchNormalizeAudio" type="checkbox" checked style="width:auto" />
+                    Normalize audio
+                  </label>
+                </div>
+                <div class="col">
+                  <label style="display:flex; gap:8px; align-items:center">
+                    <input id="batchDebugKeepWavs" type="checkbox" style="width:auto" />
+                    Debug: keep WAVs
+                  </label>
+                </div>
+              </div>
+              
+              <div class="row" style="margin-top:10px">
+                <div class="col">
+                  <label>Pause on language switch (ms)</label>
+                  <select id="batchPauseSwitchLang">
+                    <option value="160">160</option>
+                    <option value="180" selected>180 (default)</option>
+                    <option value="200">200</option>
+                    <option value="220">220</option>
+                  </select>
+                </div>
+                <div class="col">
+                  <label>Sentence-end pause (ms)</label>
+                  <select id="batchPauseSentenceEnd">
+                    <option value="300">300</option>
+                    <option value="350" selected>350 (default)</option>
+                    <option value="400">400</option>
+                  </select>
                 </div>
               </div>
             </div>
@@ -975,6 +1548,9 @@ const BASE = "{PUBLIC_BASE_URL}";
 // Store last conversion result and blob URL for preview/download
 let lastResult = null;
 let lastBlobUrl = null;
+// Lazy-loaded DOM elements for estimated duration display
+let estimatedDurationEl = null;
+let estimatedDurationValueEl = null;
 
 // localStorage keys for persisting user data (versioned for future migrations)
 const LS_KEYS = {{
@@ -1009,9 +1585,15 @@ const defaultPresets = [
   }},
 ];
 
+// Helper function to get player element safely
+function getPlayerEl() {{
+  return document.getElementById("player");
+}}
+
 function setStatus(kind, msg) {{
   const badge = document.getElementById("statusBadge");
   const text = document.getElementById("statusText");
+  if (!badge || !text) return;
   badge.className = "badge";
   if (kind === "good") badge.classList.add("good");
   if (kind === "bad") badge.classList.add("bad");
@@ -1026,17 +1608,22 @@ function tabsInit() {{
       t.classList.add("active");
       const name = t.dataset.tab;
       ["convert","batch","presets","history","tools"].forEach(n => {{
-        document.getElementById("tab-" + n).style.display = (n === name) ? "block" : "none";
+        const tabEl = document.getElementById("tab-" + n);
+        if (tabEl) tabEl.style.display = (n === name) ? "block" : "none";
       }});
       if (name === "history") refreshHistory();
       if (name === "tools") refreshTools();
+      // Sync SRT mode UI when switching tabs
+      if (name === "convert") syncSrtModeConvert();
+      if (name === "batch") syncSrtModeBatch();
     }});
   }});
 }}
 
 // Get API key from input field
 function getApiKey() {{
-  return document.getElementById("apiKey").value;
+  const apiKeyEl = document.getElementById("apiKey");
+  return apiKeyEl ? apiKeyEl.value : "";
 }}
 
 function persistApiKey() {{
@@ -1047,7 +1634,10 @@ function persistApiKey() {{
 // Restore API key from localStorage on page load
 function restoreApiKey() {{
   const k = localStorage.getItem(LS_KEYS.apiKey);
-  if (k) document.getElementById("apiKey").value = k;
+  if (k) {{
+    const apiKeyEl = document.getElementById("apiKey");
+    if (apiKeyEl) apiKeyEl.value = k;
+  }}
 }}
 
 async function loadVoices() {{
@@ -1064,41 +1654,98 @@ async function loadVoices() {{
   }}
   const data = await r.json();
   const sel = document.getElementById("voice");
-  sel.innerHTML = "";
-  data.voices.forEach(v => {{
-    const o = document.createElement("option");
-    o.value = v;
-    o.textContent = v;
-    sel.appendChild(o);
+  if (sel) {{
+    sel.innerHTML = "";
+    data.voices.forEach(v => {{
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = v;
+      sel.appendChild(o);
+    }});
+    // Update batch voice indicator when voice is selected
+    updateBatchVoiceIndicator();
+  }}
+  
+  // Populate tagged voice dropdowns (EN and ES)
+  const taggedEnVoice = document.getElementById("taggedEnVoice");
+  const taggedEsVoice = document.getElementById("taggedEsVoice");
+  const batchTaggedEnVoice = document.getElementById("batchTaggedEnVoice");
+  const batchTaggedEsVoice = document.getElementById("batchTaggedEsVoice");
+  
+  [taggedEnVoice, taggedEsVoice, batchTaggedEnVoice, batchTaggedEsVoice].forEach(sel => {{
+    if (sel) {{
+      sel.innerHTML = "";
+      data.voices.forEach(v => {{
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = v;
+        sel.appendChild(o);
+      }});
+    }}
   }});
+  
   setStatus("good", "Voices loaded: " + data.voices.length);
+  updateBatchVoiceIndicator();
   refreshTools();
 }}
 
 // Clear all form fields and reset to defaults
 function clearText() {{
-  document.getElementById("text").value = "";
-  document.getElementById("basename").value = "";
-  document.getElementById("lengthScale").value = "";
-  document.getElementById("pauseBetweenLines").value = "300";
-  document.getElementById("mp3Quality").value = "3";
-  document.getElementById("volumePct").value = "100";
-  document.getElementById("pitchPct").value = "100";
+  const textEl = document.getElementById("text");
+  if (textEl) textEl.value = "";
+  const basenameEl = document.getElementById("basename");
+  if (basenameEl) basenameEl.value = "";
+  const lengthScaleEl = document.getElementById("lengthScale");
+  if (lengthScaleEl) lengthScaleEl.value = "";
+  const pauseBetweenLinesEl = document.getElementById("pauseBetweenLines");
+  if (pauseBetweenLinesEl) pauseBetweenLinesEl.value = "300";
+  const mp3QualityEl = document.getElementById("mp3Quality");
+  if (mp3QualityEl) mp3QualityEl.value = "3";
+  const volumePctEl = document.getElementById("volumePct");
+  if (volumePctEl) volumePctEl.value = "100";
+  const pitchPctEl = document.getElementById("pitchPct");
+  if (pitchPctEl) pitchPctEl.value = "100";
+  
+  // Phase 2: Reset SRT fields
+  const makeSrtEl = document.getElementById("makeSrt");
+  if (makeSrtEl) {{
+    makeSrtEl.checked = false;
+    toggleSrtMode();
+  }}
+  
+  // Phase 2: Reset tagged mode fields
+  const taggedModeEl = document.getElementById("taggedMode");
+  if (taggedModeEl) {{
+    taggedModeEl.checked = false;
+    toggleTaggedMode();
+  }}
+  
+  // Reset debug keep WAVs
+  const debugKeepWavsEl = document.getElementById("debugKeepWavs");
+  if (debugKeepWavsEl) debugKeepWavsEl.checked = false;
 
   setStatus("idle","Cleared.");
+  syncSrtModeConvert();
   refreshTools();
 }}
 
 
 function currentPayload() {{
-  const model = document.getElementById("voice").value || "";
-  const text = document.getElementById("text").value || "";
-  const basename = document.getElementById("basename").value || null;
+  const voiceEl = document.getElementById("voice");
+  const model = voiceEl ? voiceEl.value || "" : "";
+  const textEl = document.getElementById("text");
+  const text = textEl ? textEl.value || "" : "";
+  const basenameEl = document.getElementById("basename");
+  const basename = basenameEl ? basenameEl.value || null : null;
 
-  const lengthScaleRaw = document.getElementById("lengthScale").value;
-  const pauseRaw = document.getElementById("pauseBetweenLines").value;
-  const volumeRaw = document.getElementById("volumePct").value;
-  const pitchRaw = document.getElementById("pitchPct").value;
+  const lengthScaleEl = document.getElementById("lengthScale");
+  const lengthScaleRaw = lengthScaleEl ? lengthScaleEl.value : "";
+  const pauseEl = document.getElementById("pauseBetweenLines");
+  const pauseRaw = pauseEl ? pauseEl.value : "";
+  const volumeEl = document.getElementById("volumePct");
+  const volumeRaw = volumeEl ? volumeEl.value : "";
+  const pitchEl = document.getElementById("pitchPct");
+  const pitchRaw = pitchEl ? pitchEl.value : "";
 
   const payload = {{
     model: model,
@@ -1111,19 +1758,293 @@ function currentPayload() {{
   // Always send pause_between_lines_ms as an int (0/200/300/500/800)
   // Backward compatible: server ignores it if not implemented; your server now supports it.
   payload.pause_between_lines_ms = parseInt(pauseRaw || "0", 10);
-  const mp3QualityRaw = document.getElementById("mp3Quality").value;
+  const mp3QualityEl = document.getElementById("mp3Quality");
+  const mp3QualityRaw = mp3QualityEl ? mp3QualityEl.value : "3";
   payload.mp3_quality = parseInt(mp3QualityRaw || "3", 10);
   payload.volume_pct = parseInt(volumeRaw || "100", 10);
   payload.pitch_pct = parseInt(pitchRaw || "100", 10);
 
+  // Phase 2: SRT fields (always available, independent of tagged mode)
+  const makeSrtEl = document.getElementById("makeSrt");
+  if (makeSrtEl) {{
+    payload.make_srt = makeSrtEl.checked;
+    if (payload.make_srt) {{
+      const srtModeEl = document.getElementById("srtMode");
+      if (srtModeEl) {{
+        let srtMode = srtModeEl.value || "auto";
+        // Ensure valid combination: if tagged_mode is false, never send "segments"
+        const taggedModeEl = document.getElementById("taggedMode");
+        const taggedMode = taggedModeEl ? taggedModeEl.checked : false;
+        if (!taggedMode && srtMode === "segments") {{
+          srtMode = "lines";
+        }}
+        // If tagged_mode is true, never send "lines" (not supported)
+        if (taggedMode && srtMode === "lines") {{
+          srtMode = "auto";
+        }}
+        payload.srt_mode = srtMode;
+      }}
+    }}
+  }}
+  
+  // Phase 2: Tagged multi-voice fields
+  const taggedModeEl = document.getElementById("taggedMode");
+  if (taggedModeEl) {{
+    payload.tagged_mode = taggedModeEl.checked;
+    if (payload.tagged_mode) {{
+      payload.normalize_audio = (() => {{
+        const el = document.getElementById("normalizeAudio");
+        return el ? el.checked !== false : true;
+      }})();
+      payload.pause_ms_switch_lang = parseInt((() => {{
+        const el = document.getElementById("pauseSwitchLang");
+        return el ? el.value || "180" : "180";
+      }})(), 10);
+      payload.pause_ms_sentence_end = parseInt((() => {{
+        const el = document.getElementById("pauseSentenceEnd");
+        return el ? el.value || "350" : "350";
+      }})(), 10);
+      payload.debug_keep_wavs = (() => {{
+        const el = document.getElementById("debugKeepWavs");
+        return el ? el.checked : false;
+      }})();
+      
+      // Build tagged_voice_map from EN/ES dropdowns
+      const taggedEnVoiceEl = document.getElementById("taggedEnVoice");
+      const taggedEsVoiceEl = document.getElementById("taggedEsVoice");
+      if (taggedEnVoiceEl && taggedEsVoiceEl) {{
+        const enVoice = taggedEnVoiceEl.value;
+        const esVoice = taggedEsVoiceEl.value;
+        if (enVoice && esVoice) {{
+          payload.tagged_voice_map = {{ "en": enVoice, "es": esVoice }};
+        }}
+      }}
+    }}
+  }}
+
   return payload;
+}}
+
+// Phase 2: Sync SRT mode UI based on tagged mode state (Convert tab)
+function syncSrtModeConvert() {{
+  const taggedModeEl = document.getElementById("taggedMode");
+  const srtModeEl = document.getElementById("srtMode");
+  const segmentsOption = document.getElementById("srtModeSegments");
+  const linesOption = srtModeEl ? [...srtModeEl.options].find(o => o.value === "lines") : null;
+  const helperEl = document.getElementById("srtModeHelper");
+  
+  if (!srtModeEl) return;
+  
+  const taggedMode = taggedModeEl ? taggedModeEl.checked : false;
+  
+  if (segmentsOption) {{
+    if (taggedMode) {{
+      segmentsOption.disabled = false;
+      segmentsOption.style.display = "";
+    }} else {{
+      segmentsOption.disabled = true;
+      segmentsOption.style.display = "none";
+      // If segments is selected, switch to "lines"
+      if (srtModeEl.value === "segments") {{
+        srtModeEl.value = "lines";
+      }}
+    }}
+  }}
+  
+  // Disable "lines" option when tagged mode is ON (not supported)
+  if (linesOption) {{
+    if (taggedMode) {{
+      linesOption.disabled = true;
+      // If lines is selected, switch to "auto"
+      if (srtModeEl.value === "lines") {{
+        srtModeEl.value = "auto";
+      }}
+    }} else {{
+      linesOption.disabled = false;
+    }}
+  }}
+  
+  if (helperEl) {{
+    if (taggedMode) {{
+      helperEl.textContent = "lines = per line breaks, segments = per tagged block";
+    }} else {{
+      helperEl.textContent = "Segments = tagged only";
+    }}
+  }}
+}}
+
+// Phase 2: Toggle SRT mode controls visibility
+function toggleSrtMode() {{
+  const makeSrtEl = document.getElementById("makeSrt");
+  if (!makeSrtEl) return;
+  const checked = makeSrtEl.checked;
+  const controls = document.getElementById("srtModeControls");
+  if (controls) controls.style.display = checked ? "block" : "none";
+  if (checked) syncSrtModeConvert();
+  refreshTools();
+}}
+
+// Phase 2: Sync SRT mode UI based on tagged mode state (Batch tab)
+function syncSrtModeBatch() {{
+  const batchTaggedModeEl = document.getElementById("batchTaggedMode");
+  const batchSrtModeEl = document.getElementById("batchSrtMode");
+  const segmentsOption = document.getElementById("batchSrtModeSegments");
+  const linesOption = batchSrtModeEl ? [...batchSrtModeEl.options].find(o => o.value === "lines") : null;
+  const helperEl = document.getElementById("batchSrtModeHelper");
+  
+  if (!batchSrtModeEl) return;
+  
+  const batchTaggedMode = batchTaggedModeEl ? batchTaggedModeEl.checked : false;
+  
+  if (segmentsOption) {{
+    if (batchTaggedMode) {{
+      segmentsOption.disabled = false;
+      segmentsOption.style.display = "";
+    }} else {{
+      segmentsOption.disabled = true;
+      segmentsOption.style.display = "none";
+      // If segments is selected, switch to "lines"
+      if (batchSrtModeEl.value === "segments") {{
+        batchSrtModeEl.value = "lines";
+      }}
+    }}
+  }}
+  
+  // Disable "lines" option when batch tagged mode is ON (not supported)
+  if (linesOption) {{
+    if (batchTaggedMode) {{
+      linesOption.disabled = true;
+      // If lines is selected, switch to "auto"
+      if (batchSrtModeEl.value === "lines") {{
+        batchSrtModeEl.value = "auto";
+      }}
+    }} else {{
+      linesOption.disabled = false;
+    }}
+  }}
+  
+  if (helperEl) {{
+    if (batchTaggedMode) {{
+      helperEl.textContent = "lines = per line breaks, segments = per tagged block";
+    }} else {{
+      helperEl.textContent = "Segments = tagged only";
+    }}
+  }}
+}}
+
+// Phase 2: Toggle batch SRT mode controls visibility
+function toggleBatchSrtMode() {{
+  const batchMakeSrtEl = document.getElementById("batchMakeSrt");
+  if (!batchMakeSrtEl) return;
+  const checked = batchMakeSrtEl.checked;
+  const controls = document.getElementById("batchSrtModeControls");
+  if (controls) controls.style.display = checked ? "block" : "none";
+  if (checked) syncSrtModeBatch();
+}}
+
+// Phase 2: Toggle tagged mode controls visibility
+function toggleTaggedMode() {{
+  const taggedModeEl = document.getElementById("taggedMode");
+  if (!taggedModeEl) return;
+  const checked = taggedModeEl.checked;
+  const controls = document.getElementById("taggedControls");
+  if (controls) controls.style.display = checked ? "block" : "none";
+  
+  // Show/hide debug checkbox
+  const debugKeepWavsEl = document.getElementById("debugKeepWavs");
+  if (debugKeepWavsEl) {{
+    debugKeepWavsEl.closest(".col").style.display = checked ? "block" : "none";
+  }}
+  
+  // Sync SRT mode UI
+  syncSrtModeConvert();
+  refreshTools();
+}}
+
+// Phase 2: Toggle batch tagged mode controls visibility
+function toggleBatchTaggedMode() {{
+  const batchTaggedModeEl = document.getElementById("batchTaggedMode");
+  if (!batchTaggedModeEl) return;
+  const checked = batchTaggedModeEl.checked;
+  const controls = document.getElementById("batchTaggedControls");
+  if (controls) controls.style.display = checked ? "block" : "none";
+  
+  // Show/hide debug checkbox
+  const batchDebugKeepWavsEl = document.getElementById("batchDebugKeepWavs");
+  if (batchDebugKeepWavsEl) {{
+    batchDebugKeepWavsEl.closest(".col").style.display = checked ? "block" : "none";
+  }}
+  
+  // Sync SRT mode UI
+  syncSrtModeBatch();
+}}
+
+// Phase 2: Insert language tag block at cursor position
+function insertTagBlock() {{
+  const textarea = document.getElementById("text");
+  const lang = document.getElementById("currentLang")?.value || "en";
+  const cursorPos = textarea.selectionStart;
+  const textBefore = textarea.value.substring(0, cursorPos);
+  const textAfter = textarea.value.substring(cursorPos);
+  
+  const block = `[${{lang}}]\n\n[/${{lang}}]`;
+  textarea.value = textBefore + block + textAfter;
+  
+  // Place cursor inside the block
+  const newPos = cursorPos + `[${{lang}}]\n`.length;
+  textarea.setSelectionRange(newPos, newPos);
+  textarea.focus();
+  
+  refreshTools();
+}}
+
+// Phase 2: Insert language tag block at cursor position in Batch textarea
+function insertBatchTagBlock() {{
+  const textarea = document.getElementById("batchText");
+  if (!textarea) return;
+  
+  const batchCurrentLangEl = document.getElementById("batchCurrentLang");
+  const lang = batchCurrentLangEl ? (batchCurrentLangEl.value || "en") : "en";
+  
+  // Get cursor position (fallback to end if not supported)
+  let cursorPos = textarea.value.length;
+  if (typeof textarea.selectionStart === "number") {{
+    cursorPos = textarea.selectionStart;
+  }}
+  
+  const textBefore = textarea.value.substring(0, cursorPos);
+  const textAfter = textarea.value.substring(cursorPos);
+  
+  const block = `[${{lang}}]\n\n[/${{lang}}]`;
+  textarea.value = textBefore + block + textAfter;
+  
+  // Place cursor inside the block (on the blank line between tags)
+  if (typeof textarea.setSelectionRange === "function") {{
+    const newPos = cursorPos + `[${{lang}}]\n`.length;
+    textarea.setSelectionRange(newPos, newPos);
+  }}
+  textarea.focus();
+}}
+
+// Update batch voice indicator from Convert tab voice selector
+function updateBatchVoiceIndicator() {{
+  const voiceEl = document.getElementById("voice");
+  const indicatorEl = document.getElementById("batchVoiceIndicator");
+  if (!indicatorEl) return;
+  
+  if (voiceEl && voiceEl.value) {{
+    indicatorEl.textContent = voiceEl.value;
+  }} else {{
+    indicatorEl.textContent = "Not selected";
+  }}
 }}
 
 // Update Tools tab with current payload JSON and curl command
 // Called when form values change
 function refreshTools() {{
   const payload = currentPayload();
-  document.getElementById("payloadBox").textContent = JSON.stringify(payload, null, 2);
+  const payloadBox = document.getElementById("payloadBox");
+  if (payloadBox) payloadBox.textContent = JSON.stringify(payload, null, 2);
 
   const curl = [
     'curl -s "' + BASE + '/tts" \\\\',
@@ -1131,7 +2052,8 @@ function refreshTools() {{
     '  -H "X-API-Key: $TTS_API_KEY" \\\\',
     "  -d '" + JSON.stringify(payload).replace(/'/g, "'\\''") + "'"
   ].join("\\n");
-  document.getElementById("curlBox").textContent = curl;
+  const curlBox = document.getElementById("curlBox");
+  if (curlBox) curlBox.textContent = curl;
 }}
 
 // Main conversion function: sends text to TTS API and handles response
@@ -1149,7 +2071,8 @@ async function convert() {{
   if (!payload.model) {{ setStatus("bad","Pick a voice model (Load voices first)."); return; }}
   if (!payload.text || payload.text.trim().length < 1) {{ setStatus("bad","Text is empty."); return; }}
 
-  document.getElementById("btnConvert").disabled = true;
+  const btnConvert = document.getElementById("btnConvert");
+  if (btnConvert) btnConvert.disabled = true;
   setStatus("idle","Converting...");
 
   const r = await fetch("/tts", {{
@@ -1164,19 +2087,90 @@ async function convert() {{
   if (!r.ok) {{
     const t = await r.text();
     setStatus("bad","TTS error: " + t);
-    document.getElementById("btnConvert").disabled = false;
+    const btnConvert = document.getElementById("btnConvert");
+    if (btnConvert) btnConvert.disabled = false;
     return;
   }}
 
   const data = await r.json();
   lastResult = data;
 
+  // Get player element once for reuse throughout this function
+  const player = getPlayerEl();
+
+  // Show/hide SRT download button based on response
+  const btnDownloadSrt = document.getElementById("btnDownloadSrt");
+  if (btnDownloadSrt) {{
+    if (data.srt_filename && data.srt_download_url) {{
+      btnDownloadSrt.style.display = "block";
+    }} else {{
+      btnDownloadSrt.style.display = "none";
+    }}
+  }}
+
+  // Show estimated duration if available
+  if (!estimatedDurationEl) {{
+    estimatedDurationEl = document.getElementById("estimatedDuration");
+  }}
+  if (!estimatedDurationValueEl) {{
+    estimatedDurationValueEl = document.getElementById("estimatedDurationValue");
+  }}
+  if (estimatedDurationEl && estimatedDurationValueEl) {{
+    if (data.estimated_duration_ms || data.estimated_duration_sec) {{
+      const durationSec = data.estimated_duration_sec || (data.estimated_duration_ms ? (data.estimated_duration_ms / 1000.0) : 0);
+      estimatedDurationValueEl.textContent = durationSec.toFixed(1);
+      estimatedDurationEl.style.display = "block";
+    }} else {{
+      estimatedDurationEl.style.display = "none";
+    }}
+  }}
+
+  // Phase 2: Handle ZIP response (tagged mode + make_srt - legacy behavior, optional)
+  if (data.zip_filename && data.zip_download_url) {{
+    const zipResp = await fetch(data.zip_download_url.replace(BASE, ""), {{
+      headers: {{ "X-API-Key": key }}
+    }});
+    if (!zipResp.ok) {{
+      setStatus("bad","ZIP download fetch failed.");
+      const btnConvert = document.getElementById("btnConvert");
+      if (btnConvert) btnConvert.disabled = false;
+      return;
+    }}
+    const zipBlob = await zipResp.blob();
+    if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+    lastBlobUrl = URL.createObjectURL(zipBlob);
+    
+    // For ZIP, hide audio player and update download button
+    if (player) player.style.display = "none";
+    const btnDownload = document.getElementById("btnDownloadLast");
+    if (btnDownload) btnDownload.textContent = "Download ZIP (MP3 + SRT)";
+    const downloadNote = document.getElementById("downloadNote");
+    if (downloadNote) downloadNote.textContent = "ZIP contains MP3 and SRT files. Download requires API key header.";
+    
+    setStatus("good","Done: " + data.zip_filename + " (contains MP3 + SRT)");
+    const resultBox = document.getElementById("resultBox");
+    if (resultBox) resultBox.style.display = "block";
+    const btnConvert = document.getElementById("btnConvert");
+    if (btnConvert) btnConvert.disabled = false;
+    refreshTools();
+    return;
+  }}
+  
+  // Normal MP3: show audio player
+  if (player) player.style.display = "block";
+  const btnDownload = document.getElementById("btnDownloadLast");
+  if (btnDownload) btnDownload.textContent = "Download MP3";
+  const downloadNote = document.getElementById("downloadNote");
+  if (downloadNote) downloadNote.textContent = "Download is fetched with the API key header (URL alone won't work without auth).";
+
+  // Normal MP3 response
   const mp3Resp = await fetch("/download/" + data.filename, {{
     headers: {{ "X-API-Key": key }}
   }});
   if (!mp3Resp.ok) {{
     setStatus("bad","Download fetch failed.");
-    document.getElementById("btnConvert").disabled = false;
+    const btnConvert = document.getElementById("btnConvert");
+    if (btnConvert) btnConvert.disabled = false;
     return;
   }}
 
@@ -1184,11 +2178,30 @@ async function convert() {{
   if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
   lastBlobUrl = URL.createObjectURL(blob);
 
-  const player = document.getElementById("player");
-  player.src = lastBlobUrl;
+  if (player) {{
+    player.src = lastBlobUrl;
+  }}
 
-  document.getElementById("resultBox").style.display = "block";
+  const resultBox = document.getElementById("resultBox");
+  if (resultBox) resultBox.style.display = "block";
   setStatus("good","Done: " + data.filename);
+
+  // Show estimated duration if available
+  if (!estimatedDurationEl) {{
+    estimatedDurationEl = document.getElementById("estimatedDuration");
+  }}
+  if (!estimatedDurationValueEl) {{
+    estimatedDurationValueEl = document.getElementById("estimatedDurationValue");
+  }}
+  if (estimatedDurationEl && estimatedDurationValueEl) {{
+    if (data.estimated_duration_ms || data.estimated_duration_sec) {{
+      const durationSec = data.estimated_duration_sec || (data.estimated_duration_ms ? (data.estimated_duration_ms / 1000.0) : 0);
+      estimatedDurationValueEl.textContent = durationSec.toFixed(1);
+      estimatedDurationEl.style.display = "block";
+    }} else {{
+      estimatedDurationEl.style.display = "none";
+    }}
+  }}
 
   pushHistory({{
     ts: Date.now(),
@@ -1200,7 +2213,8 @@ async function convert() {{
     pitch_pct: payload.pitch_pct,
     textPreview: (payload.text || "").slice(0, 180),
     length_scale: payload.length_scale || null,
-    pause_between_lines_ms: payload.pause_between_lines_ms || 0
+    pause_between_lines_ms: payload.pause_between_lines_ms || 0,
+    estimated_duration_ms: data.estimated_duration_ms || null
   }});
 
   document.getElementById("btnConvert").disabled = false;
@@ -1210,6 +2224,7 @@ async function convert() {{
 function setBatchStatus(kind, msg) {{
   const badge = document.getElementById("batchStatusBadge");
   const text = document.getElementById("batchStatusText");
+  if (!badge || !text) return;
   badge.className = "badge";
   if (kind === "good") badge.classList.add("good");
   if (kind === "bad") badge.classList.add("bad");
@@ -1218,11 +2233,28 @@ function setBatchStatus(kind, msg) {{
 }}
 
 function clearBatch() {{
-  document.getElementById("batchPrefix").value = "batch";
-  document.getElementById("batchText").value = "";
-  document.getElementById("batchZip").checked = true;
-  document.getElementById("batchAsync").checked = false;
-  document.getElementById("batchResults").innerHTML = "";
+  const batchPrefixEl = document.getElementById("batchPrefix");
+  if (batchPrefixEl) batchPrefixEl.value = "batch";
+  const batchTextEl = document.getElementById("batchText");
+  if (batchTextEl) batchTextEl.value = "";
+  const batchZipEl = document.getElementById("batchZip");
+  if (batchZipEl) batchZipEl.checked = true;
+  const batchAsyncEl = document.getElementById("batchAsync");
+  if (batchAsyncEl) batchAsyncEl.checked = false;
+  // Phase 2: Reset batch tagged mode
+  const batchTaggedEl = document.getElementById("batchTaggedMode");
+  if (batchTaggedEl) {{
+    batchTaggedEl.checked = false;
+    toggleBatchTaggedMode();
+  }}
+  
+  // Reset batch debug keep WAVs
+  const batchDebugKeepWavsEl = document.getElementById("batchDebugKeepWavs");
+  if (batchDebugKeepWavsEl) batchDebugKeepWavsEl.checked = false;
+  
+  const batchResultsEl = document.getElementById("batchResults");
+  if (batchResultsEl) batchResultsEl.innerHTML = "";
+  syncSrtModeBatch();
   setBatchStatus("idle","Cleared.");
 }}
 
@@ -1254,6 +2286,9 @@ function renderBatchResults(results, zipUrl) {{
   results.forEach(r => {{
     const div = document.createElement("div");
     div.className = "hitem";
+    const srtButton = r.srt_filename ? `<button class="secondary" onclick="batchDownloadSrt('${{r.srt_filename}}')">Download SRT</button>` : "";
+    const estimatedText = (r.estimated_duration_ms || r.estimated_duration_sec) ? 
+      `<div class="small" style="margin-top:4px;">Estimated: ${{(r.estimated_duration_sec || (r.estimated_duration_ms / 1000.0)).toFixed(1)}}s</div>` : "";
     div.innerHTML = `
       <div class="meta">
         <div class="left">
@@ -1261,13 +2296,32 @@ function renderBatchResults(results, zipUrl) {{
         </div>
         <div class="left">
           <button class="secondary" onclick="batchPreview('${{r.filename}}')">Play</button>
-          <button class="secondary" onclick="batchDownload('${{r.filename}}')">Download</button>
+          <button class="secondary" onclick="batchDownload('${{r.filename}}')">Download MP3</button>
+          ${{srtButton}}
         </div>
       </div>
+      ${{estimatedText}}
       <audio id="aud_${{r.filename.replace(/[^a-zA-Z0-9]/g,'_')}}" controls style="width:100%"></audio>
     `;
     box.appendChild(div);
   }});
+}}
+
+async function batchDownloadSrt(filename) {{
+  try {{
+    const blob = await fetchBlobAuthed("/downloadsrt/" + filename);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setBatchStatus("good", "SRT downloaded: " + filename);
+  }} catch (e) {{
+    setBatchStatus("bad", "SRT download failed: " + e);
+  }}
 }}
 
 async function fetchBlobAuthed(path) {{
@@ -1356,28 +2410,98 @@ async function generateBatch() {{
   if (!key) {{ setBatchStatus("bad","Missing API key."); return; }}
   persistApiKey();
 
-  const model = document.getElementById("voice").value || "";
+  const voiceEl = document.getElementById("voice");
+  const model = voiceEl ? voiceEl.value || "" : "";
   if (!model) {{ setBatchStatus("bad","Pick a voice model (Load voices first)."); return; }}
 
-  const blocks = parseBatchBlocks(document.getElementById("batchText").value || "");
+  const batchTextEl = document.getElementById("batchText");
+  const blocks = parseBatchBlocks(batchTextEl ? batchTextEl.value || "" : "");
   if (blocks.length === 0) {{ setBatchStatus("bad","No blocks found."); return; }}
 
+  // Phase 2: Get tagged mode settings for batch
+  const batchTaggedModeEl = document.getElementById("batchTaggedMode");
+  const batchTaggedMode = batchTaggedModeEl ? batchTaggedModeEl.checked : false;
+  const batchMakeSrtEl = document.getElementById("batchMakeSrt");
+  const batchMakeSrt = batchMakeSrtEl ? batchMakeSrtEl.checked : false;
+  
+  const batchPrefixEl = document.getElementById("batchPrefix");
+  const pauseBetweenLinesEl = document.getElementById("pauseBetweenLines");
+  const lengthScaleEl = document.getElementById("lengthScale");
+  const mp3QualityEl = document.getElementById("mp3Quality");
+  const volumePctEl = document.getElementById("volumePct");
+  const pitchPctEl = document.getElementById("pitchPct");
+  const batchSrtModeEl = document.getElementById("batchSrtMode");
+  
+  // Build tagged_voice_map for batch if tagged mode is enabled
+  let batchTaggedVoiceMap = null;
+  if (batchTaggedMode) {{
+    const batchTaggedEnVoiceEl = document.getElementById("batchTaggedEnVoice");
+    const batchTaggedEsVoiceEl = document.getElementById("batchTaggedEsVoice");
+    if (batchTaggedEnVoiceEl && batchTaggedEsVoiceEl) {{
+      const enVoice = batchTaggedEnVoiceEl.value;
+      const esVoice = batchTaggedEsVoiceEl.value;
+      if (enVoice && esVoice) {{
+        batchTaggedVoiceMap = {{ "en": enVoice, "es": esVoice }};
+      }}
+    }}
+  }}
+  
   const payload = {{
     model: model,
-    basename_prefix: (document.getElementById("batchPrefix").value || "batch"),
+    basename_prefix: (batchPrefixEl ? batchPrefixEl.value || "batch" : "batch"),
     items: blocks.map(t => ({{ text: t }})),
     params: {{
-      pause_between_lines_ms: parseInt(document.getElementById("pauseBetweenLines").value || "300", 10),
-      length_scale: (document.getElementById("lengthScale").value ? parseFloat(document.getElementById("lengthScale").value) : null),
-      mp3_quality: parseInt(document.getElementById("mp3Quality").value || "3", 10),
-      volume_pct: parseInt(document.getElementById("volumePct").value || "100", 10),
-      pitch_pct: parseInt(document.getElementById("pitchPct").value || "100", 10)
+      pause_between_lines_ms: parseInt(pauseBetweenLinesEl ? pauseBetweenLinesEl.value || "300" : "300", 10),
+      length_scale: (lengthScaleEl && lengthScaleEl.value ? parseFloat(lengthScaleEl.value) : null),
+      mp3_quality: parseInt(mp3QualityEl ? mp3QualityEl.value || "3" : "3", 10),
+      volume_pct: parseInt(volumePctEl ? volumePctEl.value || "100" : "100", 10),
+      pitch_pct: parseInt(pitchPctEl ? pitchPctEl.value || "100" : "100", 10),
+      // Phase 2: Tagged mode fields
+      tagged_mode: batchTaggedMode,
+      srt_mode: (() => {{
+        if (!batchSrtModeEl) return "auto";
+        let srtMode = batchSrtModeEl.value || "auto";
+        // Ensure valid combination: if tagged_mode is false, never send "segments"
+        if (!batchTaggedMode && srtMode === "segments") {{
+          srtMode = "lines";
+        }}
+        // If tagged_mode is true, never send "lines" (not supported)
+        if (batchTaggedMode && srtMode === "lines") {{
+          srtMode = "auto";
+        }}
+        return srtMode;
+      }})(),
+      tagged_voice_map: batchTaggedVoiceMap,
+      normalize_audio: (() => {{
+        const el = document.getElementById("batchNormalizeAudio");
+        return el ? el.checked !== false : true;
+      }})(),
+      pause_ms_switch_lang: (() => {{
+        const el = document.getElementById("batchPauseSwitchLang");
+        return parseInt(el ? el.value || "180" : "180", 10);
+      }})(),
+      pause_ms_sentence_end: (() => {{
+        const el = document.getElementById("batchPauseSentenceEnd");
+        return parseInt(el ? el.value || "350" : "350", 10);
+      }})(),
+      debug_keep_wavs: (() => {{
+        const el = document.getElementById("batchDebugKeepWavs");
+        return batchTaggedMode && el ? el.checked : false;
+      }})()
     }},
-    make_zip: document.getElementById("batchZip").checked,
-    async_mode: document.getElementById("batchAsync").checked
+    make_srt: batchMakeSrt,
+    make_zip: (() => {{
+      const el = document.getElementById("batchZip");
+      return el ? el.checked : true;
+    }})(),
+    async_mode: (() => {{
+      const el = document.getElementById("batchAsync");
+      return el ? el.checked : false;
+    }})()
   }};
 
-  document.getElementById("btnBatch").disabled = true;
+  const btnBatch = document.getElementById("btnBatch");
+  if (btnBatch) btnBatch.disabled = true;
   setBatchStatus("idle", "Generating batch (" + blocks.length + " items)...");
 
   try {{
@@ -1402,18 +2526,48 @@ async function generateBatch() {{
   }} catch (e) {{
     setBatchStatus("bad", "Batch failed: " + e);
   }} finally {{
-    document.getElementById("btnBatch").disabled = false;
+    const btnBatch = document.getElementById("btnBatch");
+    if (btnBatch) btnBatch.disabled = false;
   }}
 }}
 
 function downloadLast() {{
   if (!lastResult || !lastBlobUrl) return;
+  // Phase 2: Handle ZIP download (tagged mode + make_srt)
+  const filename = lastResult.zip_filename || lastResult.filename;
   const a = document.createElement("a");
   a.href = lastBlobUrl;
-  a.download = lastResult.filename;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
+}}
+
+async function downloadLastSrt() {{
+  if (!lastResult || !lastResult.srt_filename || !lastResult.srt_download_url) return;
+  const key = getApiKey();
+  if (!key) {{ setStatus("bad","Missing API key."); return; }}
+  
+  try {{
+    const srtResp = await fetch(lastResult.srt_download_url.replace(BASE, ""), {{
+      headers: {{ "X-API-Key": key }}
+    }});
+    if (!srtResp.ok) {{
+      setStatus("bad","SRT download failed.");
+      return;
+    }}
+    const blob = await srtResp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = lastResult.srt_filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(a.href);
+    setStatus("good","SRT downloaded: " + lastResult.srt_filename);
+  }} catch (e) {{
+    setStatus("bad","SRT download error: " + e);
+  }}
 }}
 
 async function copy(text) {{
@@ -1431,11 +2585,13 @@ function copyLastLink() {{
 }}
 
 function copyPayload() {{
-  copy(document.getElementById("payloadBox").textContent);
+  const payloadBox = document.getElementById("payloadBox");
+  if (payloadBox) copy(payloadBox.textContent);
 }}
 
 function copyCurl() {{
-  copy(document.getElementById("curlBox").textContent);
+  const curlBox = document.getElementById("curlBox");
+  if (curlBox) copy(curlBox.textContent);
 }}
 
 function getPresets() {{
@@ -1472,16 +2628,86 @@ function applyPreset() {{
   const p = presets[idx];
   if (!p) return;
 
-  document.querySelector('.tab[data-tab="convert"]').click();
+  const convertTab = document.querySelector('.tab[data-tab="convert"]');
+  if (convertTab) convertTab.click();
 
-  document.getElementById("basename").value = p.basename || "";
-  document.getElementById("text").value = p.text || "";
-  document.getElementById("lengthScale").value = p.lengthScale || "";
+  // Voice model (if available)
+  if (p.voice) {{
+    const voiceSel = document.getElementById("voice");
+    if (voiceSel && [...voiceSel.options].some(o => o.value === p.voice)) {{
+      voiceSel.value = p.voice;
+    }}
+  }}
 
-  document.getElementById("pauseBetweenLines").value = p.pauseBetweenLines || "300";
-  document.getElementById("mp3Quality").value = p.mp3Quality || "3";
-  document.getElementById("volumePct").value = p.volumePct || "100";
-  document.getElementById("pitchPct").value = p.pitchPct || "100";
+  const basenameEl = document.getElementById("basename");
+  if (basenameEl) basenameEl.value = p.basename || "";
+  const textEl = document.getElementById("text");
+  if (textEl) textEl.value = p.text || "";
+  const lengthScaleEl = document.getElementById("lengthScale");
+  if (lengthScaleEl) lengthScaleEl.value = p.lengthScale || "";
+
+  const pauseBetweenLinesEl = document.getElementById("pauseBetweenLines");
+  if (pauseBetweenLinesEl) pauseBetweenLinesEl.value = p.pauseBetweenLines || "300";
+  const mp3QualityEl = document.getElementById("mp3Quality");
+  if (mp3QualityEl) mp3QualityEl.value = p.mp3Quality || "3";
+  const volumePctEl = document.getElementById("volumePct");
+  if (volumePctEl) volumePctEl.value = p.volumePct || "100";
+  const pitchPctEl = document.getElementById("pitchPct");
+  if (pitchPctEl) pitchPctEl.value = p.pitchPct || "100";
+
+  // Phase 2: SRT fields (always available)
+  const makeSrtEl = document.getElementById("makeSrt");
+  if (makeSrtEl && p.makeSrt !== undefined) {{
+    makeSrtEl.checked = p.makeSrt;
+    toggleSrtMode();
+    if (p.makeSrt && p.srtMode) {{
+      const srtModeEl = document.getElementById("srtMode");
+      if (srtModeEl) srtModeEl.value = p.srtMode;
+    }}
+  }}
+  
+  // Phase 2: Tagged mode fields
+  if (p.taggedMode !== undefined) {{
+    const taggedModeEl = document.getElementById("taggedMode");
+    if (taggedModeEl) {{
+      taggedModeEl.checked = p.taggedMode;
+      toggleTaggedMode();
+      if (p.taggedMode) {{
+        const normalizeAudioEl = document.getElementById("normalizeAudio");
+        if (normalizeAudioEl && p.normalizeAudio !== undefined) normalizeAudioEl.checked = p.normalizeAudio;
+        const pauseSwitchLangEl = document.getElementById("pauseSwitchLang");
+        if (pauseSwitchLangEl && p.pauseSwitchLang) pauseSwitchLangEl.value = String(p.pauseSwitchLang);
+        const pauseSentenceEndEl = document.getElementById("pauseSentenceEnd");
+        if (pauseSentenceEndEl && p.pauseSentenceEnd) pauseSentenceEndEl.value = String(p.pauseSentenceEnd);
+        
+        // Restore debug keep WAVs
+        const debugKeepWavsEl = document.getElementById("debugKeepWavs");
+        if (debugKeepWavsEl && p.debugKeepWavs !== undefined) {{
+          debugKeepWavsEl.checked = p.debugKeepWavs;
+        }}
+        
+        // Restore tagged voice selections
+        if (p.taggedEnVoice) {{
+          const taggedEnVoiceEl = document.getElementById("taggedEnVoice");
+          if (taggedEnVoiceEl) {{
+            const options = [...taggedEnVoiceEl.options];
+            if (options.some(o => o.value === p.taggedEnVoice)) {{
+              taggedEnVoiceEl.value = p.taggedEnVoice;
+            }}
+          }}
+        }}
+        if (p.taggedEsVoice) {{
+          const taggedEsVoiceEl = document.getElementById("taggedEsVoice");
+          if (taggedEsVoiceEl) {{
+            const options = [...taggedEsVoiceEl.options];
+            if (options.some(o => o.value === p.taggedEsVoice)) {{
+              taggedEsVoiceEl.value = p.taggedEsVoice;
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
 
   setStatus("good","Preset applied: " + p.name);
   refreshTools();
@@ -1496,13 +2722,37 @@ function savePreset() {{
 
   const p = {{
     name: name,
+    voice: document.getElementById("voice")?.value || "",
     basename: document.getElementById("basename")?.value || "",
     lengthScale: document.getElementById("lengthScale")?.value || "",
     mp3Quality: document.getElementById("mp3Quality")?.value || "3",
     volumePct: document.getElementById("volumePct")?.value || "100",
     pitchPct: document.getElementById("pitchPct")?.value || "100",
     pauseBetweenLines: document.getElementById("pauseBetweenLines")?.value || "300",
-    text: document.getElementById("text")?.value || ""
+    text: document.getElementById("text")?.value || "",
+    // Phase 2: SRT fields (always available)
+    makeSrt: document.getElementById("makeSrt")?.checked || false,
+    srtMode: (() => {{
+      const el = document.getElementById("srtMode");
+      return el ? el.value || "auto" : "auto";
+    }})(),
+    // Phase 2: Tagged mode fields
+    taggedMode: document.getElementById("taggedMode")?.checked || false,
+    taggedEnVoice: (() => {{
+      const el = document.getElementById("taggedEnVoice");
+      return el ? el.value || "" : "";
+    }})(),
+    taggedEsVoice: (() => {{
+      const el = document.getElementById("taggedEsVoice");
+      return el ? el.value || "" : "";
+    }})(),
+    normalizeAudio: document.getElementById("normalizeAudio")?.checked !== false,
+    debugKeepWavs: (() => {{
+      const el = document.getElementById("debugKeepWavs");
+      return el ? el.checked : false;
+    }})(),
+    pauseSwitchLang: parseInt(document.getElementById("pauseSwitchLang")?.value || "180", 10),
+    pauseSentenceEnd: parseInt(document.getElementById("pauseSentenceEnd")?.value || "350", 10)
   }};
 
   const presets = getPresets();
@@ -1597,26 +2847,33 @@ function historyLoad(idx) {{
   const it = h[idx];
   if (!it) return;
 
-  document.querySelector('.tab[data-tab="convert"]').click();
+  const convertTab = document.querySelector('.tab[data-tab="convert"]');
+  if (convertTab) convertTab.click();
   const voiceSel = document.getElementById("voice");
   if (voiceSel && [...voiceSel.options].some(o => o.value === it.model)) {{
     voiceSel.value = it.model;
   }}
-    document.getElementById("basename").value = it.basename || "";
-  document.getElementById("text").value = it.textPreview || "";
-  document.getElementById("lengthScale").value =
-    it.length_scale ? String(it.length_scale) : "";
+  const basenameEl = document.getElementById("basename");
+  if (basenameEl) basenameEl.value = it.basename || "";
+  const textEl = document.getElementById("text");
+  if (textEl) textEl.value = it.textPreview || "";
+  const lengthScaleEl = document.getElementById("lengthScale");
+  if (lengthScaleEl) lengthScaleEl.value = it.length_scale ? String(it.length_scale) : "";
 
-  document.getElementById("pauseBetweenLines").value =
+  const pauseBetweenLinesEl = document.getElementById("pauseBetweenLines");
+  if (pauseBetweenLinesEl) pauseBetweenLinesEl.value =
     (it.pause_between_lines_ms != null) ? String(it.pause_between_lines_ms) : "300";
 
-  document.getElementById("mp3Quality").value =
+  const mp3QualityEl = document.getElementById("mp3Quality");
+  if (mp3QualityEl) mp3QualityEl.value =
     (it.mp3_quality != null) ? String(it.mp3_quality) : "3";
 
-  document.getElementById("volumePct").value =
+  const volumePctEl = document.getElementById("volumePct");
+  if (volumePctEl) volumePctEl.value =
     (it.volume_pct != null) ? String(it.volume_pct) : "100";
 
-  document.getElementById("pitchPct").value =
+  const pitchPctEl = document.getElementById("pitchPct");
+  if (pitchPctEl) pitchPctEl.value =
     (it.pitch_pct != null) ? String(it.pitch_pct) : "100";
 
 
@@ -1632,12 +2889,40 @@ function historyCopyName(idx) {{
 }}
 
 function init() {{
-  tabsInit();
-  restoreApiKey();
-  refreshPresetSelect();
-  refreshHistory();
-  refreshTools();
-  setStatus("idle","Ready. Paste API key, load voices.");
+  try {{
+    tabsInit();
+    restoreApiKey();
+    refreshPresetSelect();
+    refreshHistory();
+    refreshTools();
+    setStatus("idle","Ready. Paste API key, load voices.");
+    
+    // Update batch voice indicator on init
+    updateBatchVoiceIndicator();
+    
+    // Listen for voice selector changes to update batch indicator
+    const voiceEl = document.getElementById("voice");
+    if (voiceEl) {{
+      voiceEl.addEventListener("change", updateBatchVoiceIndicator);
+    }}
+    
+    // Sync SRT mode UI on init
+    syncSrtModeConvert();
+    syncSrtModeBatch();
+    
+    // Hide debug checkboxes initially (only show when tagged mode is ON)
+    const debugKeepWavsEl = document.getElementById("debugKeepWavs");
+    if (debugKeepWavsEl) {{
+      debugKeepWavsEl.closest(".col").style.display = "none";
+    }}
+    const batchDebugKeepWavsEl = document.getElementById("batchDebugKeepWavs");
+    if (batchDebugKeepWavsEl) {{
+      batchDebugKeepWavsEl.closest(".col").style.display = "none";
+    }}
+  }} catch (e) {{
+    console.error("UI init failed:", e);
+    setStatus("bad","UI init failed: " + e);
+  }}
 }}
 init();
 </script>

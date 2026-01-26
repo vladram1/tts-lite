@@ -18,6 +18,8 @@ output/
 tmp/
 *.mp3
 *.wav
+*.zip
+*.concat.txt
 
 # Docker
 *.log

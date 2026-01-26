@@ -1,6 +1,8 @@
 services:
   tts-api:
-    build: ./api
+    build:
+      context: .
+      dockerfile: api/Dockerfile
     container_name: tts-api
     restart: unless-stopped
 

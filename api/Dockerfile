@@ -12,8 +12,10 @@ RUN pip install --no-cache-dir \
     "uvicorn[standard]==0.34.0" \
     "pydantic==2.10.4"
 
-COPY app.py /app/app.py
+COPY api/ /app/api/
+COPY configs/ /app/configs/
+
 
 EXPOSE 8080
-CMD ["uvicorn", "app:app", "--host=0.0.0.0", "--port=8080"]
+CMD ["uvicorn", "api.app:app", "--host=0.0.0.0", "--port=8080"]
 

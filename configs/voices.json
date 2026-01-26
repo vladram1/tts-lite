@@ -1,0 +1,7 @@
+{
+  "default_lang": "en",
+  "langs": {
+    "en": "en_US-lessac-medium.onnx",
+    "es": "es_ES-davefx-medium.onnx"
+  }
+}
