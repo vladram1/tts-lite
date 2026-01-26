@@ -1,0 +1,12 @@
+{
+  "targets": {
+    "sample_rate": 22050,
+    "channels": 1,
+    "pcm_format": "s16le"
+  },
+  "pauses_ms": {
+    "same_lang": 120
+  },
+  "sentence_end_regex": "[.!?…]$",
+  "tagged_mp3_bitrate_kbps": 192
+}
