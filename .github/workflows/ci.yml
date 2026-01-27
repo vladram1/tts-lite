@@ -16,7 +16,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y jq
 
       - name: Build image
-        run: docker build -t tts-lite-ci ./api
+        run: docker build -t tts-lite-ci -f api/Dockerfile .
 
       - name: Run container (smoke)
         run: |
