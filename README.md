@@ -60,6 +60,16 @@ but are documented as future enhancements:
 - FastAPI backend + static UI served from the same container
 - Presets and history stored locally in the browser (no server-side user state)
 
+### Phase 2 (v0.3.x)
+- Tagged multi-voice ES/EN using explicit tags (`[en]...[/en]`, `[es]...[/es]`)
+- Per-language voice selection (EN / ES) in tagged mode
+- Independent SRT export (single + batch):
+  - `lines` mode for normal multiline text
+  - `segments` mode for tagged multi-voice
+- Estimated total audio length display (durations + pauses)
+- Batch generation with optional SRT per item
+- Debug option to keep intermediate WAVs (tagged mode)
+
 ## Architecture
 - Browser → `https://tts-lite.vladram.com` (HAProxy TLS)
 - HAProxy → container `localhost:8080` (HTTP)
@@ -70,7 +80,34 @@ but are documented as future enhancements:
 - Piper voices (`.onnx`) placed in your voices directory (not included in repo)
 - FFmpeg is inside the container (installed via Dockerfile)
 
+## Upgrade notes (v0.3.x)
+
+### Required config files
+Phase 2 features (tagged multi-voice + SRT) require these files to exist
+inside the container:
+
+- `configs/voices.json`
+- `configs/mixing.json`
+
+They are copied into the image at build time.
+
+If these files are missing:
+- Normal (single-voice) mode still works
+- Tagged mode requests will return an actionable error explaining the fix
+
+### Docker / CI note
+The Docker image must be built from the **repo root** so `configs/` is included.
+
+Example:
+```bash
+docker build -f api/Dockerfile .
+
 ## Quick start (VM)
+
+> Note:
+> - Piper voice models (`.onnx`) are not included and must be provided separately.
+> - Phase 2 tagged mode relies on `configs/voices.json` to map languages to models.
+
 1) Clone repo
 ```bash
 git clone <YOUR_REPO_URL>
