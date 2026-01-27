@@ -4,7 +4,10 @@ All notable changes to this project will be documented in this file.
 
 This project follows Semantic Versioning: `MAJOR.MINOR.PATCH`.
 
-## [Unreleased]
+## [0.3.1] - 2026-01-26
+### Fixed
+- CI: Docker build context updated to build from repo root so Phase 2 configs and modules are included
+- No runtime or API changes from v0.3.0
 
 ## [0.3.0] - 2026-01-26
 ### Added
@@ -17,7 +20,7 @@ This project follows Semantic Versioning: `MAJOR.MINOR.PATCH`.
 - UI: Tagged mode toggle with per-language voice selectors (EN/ES)
 - UI: Export SRT available in both Convert and Batch (independent from tagged mode)
 - UI: Estimated total length display (based on segment/line durations + pauses)
-- UI: Batch tagged mode controls and per-item Download SRT buttons when available
+- UI: Batch tagged mode controls and per-item “Download SRT” buttons when SRT is generated
 - Presets: save/restore selected voice model + tagged settings + SRT settings (and debug flag)
 
 ### Changed
@@ -46,3 +49,4 @@ This project follows Semantic Versioning: `MAJOR.MINOR.PATCH`.
 ### Security
 - API key protection via `X-API-Key` (single-user design)
 - Voices directory mounted read-only recommended
+
